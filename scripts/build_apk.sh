@@ -56,11 +56,58 @@ done
 NDK="${ANDROID_NDK_HOME:-$(ls -d "$SDK"/ndk/* 2>/dev/null | sort -V | tail -1)}"
 STRIP="$(ls "$NDK"/toolchains/llvm/prebuilt/*/bin/llvm-strip 2>/dev/null | head -1 || true)"
 [[ -n "$STRIP" ]] && "$STRIP" --strip-debug "$OUT"/apk/lib/arm64-v8a/*.so
+# Verify 16 KB ELF LOAD segment (and RELRO) alignment required by Android 15/16.
+python3 - "$OUT"/apk/lib/arm64-v8a/*.so <<'PY'
+import struct, sys
+PAGE = 16384
+PT_LOAD, PT_GNU_RELRO = 1, 0x6474e552
+bad = False
+for path in sys.argv[1:]:
+    data = open(path, "rb").read()
+    if data[:5] != b"\x7fELF\x02":
+        print(f"[apk] {path}: not an ELF64 binary", file=sys.stderr)
+        bad = True
+        continue
+    phoff = struct.unpack_from("<Q", data, 32)[0]
+    phentsize, phnum = struct.unpack_from("<HH", data, 54)
+    loads, relros = [], []
+    for i in range(phnum):
+        p_type, p_flags, p_offset, p_vaddr, _, p_filesz, p_memsz, p_align = struct.unpack_from(
+            "<IIQQQQQQ", data, phoff + i * phentsize
+        )
+        if p_type == PT_LOAD:
+            loads.append((p_offset, p_vaddr, p_memsz, p_align))
+            if p_align < PAGE or (p_offset % PAGE) != (p_vaddr % PAGE):
+                print(
+                    f"[apk] {path}: LOAD segment unaligned for 16 KB "
+                    f"(offset={p_offset:#x} vaddr={p_vaddr:#x} align={p_align:#x})",
+                    file=sys.stderr,
+                )
+                bad = True
+        elif p_type == PT_GNU_RELRO:
+            relros.append((p_vaddr, p_memsz))
+    for rv, rms in relros:
+        rend = rv + rms
+        if rend % PAGE != 0:
+            covers_tail = any(lv <= rv and rend == lv + lms for _, lv, lms, _ in loads)
+            if not covers_tail:
+                print(
+                    f"[apk] {path}: GNU_RELRO end {rend:#x} is not 16 KB aligned",
+                    file=sys.stderr,
+                )
+                bad = True
+if bad:
+    sys.exit(1)
+PY
 cp "$OUT/base.apk" "$OUT/unsigned.apk"
 (cd "$OUT/dex" && zip -q -X "$OUT/unsigned.apk" classes.dex)
 (cd "$OUT/apk" && zip -q -X -r "$OUT/unsigned.apk" lib assets)
 
-"$BT/zipalign" -f -p 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
+ZIPALIGN_PAGE=(-p)
+if grep -q -- '-P ' <<<"$("$BT/zipalign" 2>&1 || true)"; then
+  ZIPALIGN_PAGE=(-P 16)
+fi
+"$BT/zipalign" -f "${ZIPALIGN_PAGE[@]}" 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
 KS="${POCKETNT_KEYSTORE:-$HOME/.android/debug.keystore}"
 "$BT/apksigner" sign --ks "$KS" --ks-pass "pass:${POCKETNT_KS_PASS:-android}" \
   --out "$OUT/PocketNT.apk" "$OUT/aligned.apk"

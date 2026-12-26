@@ -10,6 +10,7 @@
 // instruction there has to be one the handler can stand in for: BL, MOV Xd, Xm, or PACIBSP (the
 // first of most functions), CBZ, CBNZ, TBZ or TBNZ.
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include <cstdlib>
 #include <cstring>
@@ -74,6 +75,7 @@ void debug_image_mapped(const std::string& path, u64 base) {
         std::lock_guard lk(g_mu);
         std::erase_if(g_sites, [&](auto& s) { return s.first >= base && s.first < end; });
     }
+    const u64 host_page = static_cast<u64>(sysconf(_SC_PAGESIZE));
     for (const char* p = breaks; p && *p;) {
         const char* end = std::strchr(p, ',');
         std::string one = end ? std::string(p, end) : std::string(p);
@@ -81,10 +83,10 @@ void debug_image_mapped(const std::string& path, u64 base) {
         size_t plus = one.find('+');
         if (plus == std::string::npos || one.substr(0, plus) != name) continue;
         u32 rva = static_cast<u32>(std::strtoul(one.c_str() + plus + 1, nullptr, 16));
-        u64 at = base + rva, page = at & ~4095ull;
+        u64 at = base + rva, page = at & ~(host_page - 1);
         u32 insn = *gp<u32>(at);
         bool ok = conditional(insn) || (insn & 0xFC000000) == 0x94000000 || (insn & 0xFFE0FFE0) == 0xAA0003E0 || insn == kPacibsp || relocatable(insn);
-        if (!ok || mprotect(gp<void>(page), 4096, PROT_READ | PROT_WRITE) != 0) {
+        if (!ok || mprotect(gp<void>(page), host_page, PROT_READ | PROT_WRITE) != 0) {
             logf("[trace] cannot break at %s (%08x)", one.c_str(), insn);
             continue;
         }
@@ -97,7 +99,7 @@ void debug_image_mapped(const std::string& path, u64 base) {
             g_sites[reinterpret_cast<u64>(slot + 1)] = Site{0, 0, nullptr, false, at + 4};
         }
         *gp<u32>(at) = kBrk;
-        mprotect(gp<void>(page), 4096, PROT_READ | PROT_EXEC);
+        mprotect(gp<void>(page), host_page, PROT_READ | PROT_EXEC);
         __builtin___clear_cache(gp<char>(at), gp<char>(at + 4));
     }
     if (!results || ("," + std::string(results) + ",").find("," + name + ",") == std::string::npos) return;
@@ -110,8 +112,10 @@ void debug_image_mapped(const std::string& path, u64 base) {
         u64 h = base + pe + 24 + opt + 40u * i;
         u32 size = *gp<u32>(h + 8), rva = *gp<u32>(h + 12), flags = *gp<u32>(h + 36);
         if (!(flags & 0x20000000)) continue;
-        u64 at = base + rva, end = at + ((size + 4095) & ~4095u);
-        if (mprotect(gp<void>(at), end - at, PROT_READ | PROT_WRITE) != 0) continue;
+        u64 at = base + rva;
+        u64 mp_start = at & ~(host_page - 1);
+        u64 mp_end = (at + size + host_page - 1) & ~(host_page - 1);
+        if (mprotect(gp<void>(mp_start), mp_end - mp_start, PROT_READ | PROT_WRITE) != 0) continue;
         // Constants among the code can look like such an instruction: leave alone what is loaded.
         std::unordered_set<u64> data;
         for (u64 p = at; p + 4 <= at + size; p += 4) {
@@ -128,8 +132,8 @@ void debug_image_mapped(const std::string& path, u64 base) {
             *gp<u32>(p) = kBrk;
             ++n;
         }
-        mprotect(gp<void>(at), end - at, PROT_READ | PROT_EXEC);
-        __builtin___clear_cache(gp<char>(at), gp<char>(end));
+        mprotect(gp<void>(mp_start), mp_end - mp_start, PROT_READ | PROT_EXEC);
+        __builtin___clear_cache(gp<char>(at), gp<char>(at + size));
     }
     logf("[trace] %zu result checks in %s", n, name.c_str());
 }

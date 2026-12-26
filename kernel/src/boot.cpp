@@ -41,7 +41,8 @@ constexpr u32 TickCountMultiplier = 0x004, InterruptTime = 0x008, SystemTime = 0
               TimeZoneBias = 0x020, TimeZoneId = 0x240, ImageNumberLow = 0x02C, ImageNumberHigh = 0x02E, NtSystemRoot = 0x030, NtBuildNumber = 0x260,
               NtProductType = 0x264, ProductTypeIsValid = 0x268, NativeProcessorArchitecture = 0x26A,
               NtMajorVersion = 0x26C, NtMinorVersion = 0x270, ProcessorFeatures = 0x274, SuiteMask = 0x2D0,
-              ActiveConsoleId = 0x2D8, CyclesPerYield = 0x2D6, NumberOfPhysicalPages = 0x2E8, QpcFrequency = 0x300, TickCount = 0x320,
+              ActiveConsoleId = 0x2D8, CyclesPerYield = 0x2D6, NumberOfPhysicalPages = 0x2E8, QpcFrequency = 0x300,
+              FullNumberOfPhysicalPages = 0x310, TickCount = 0x320,
               Cookie = 0x330, ActiveProcessorCount = 0x3C0, ActiveGroupCount = 0x3C4,
               QpcBypassEnabled = 0x3C6, QpcShift = 0x3C7;
 }
@@ -122,9 +123,12 @@ static void setup_kusd() {
     // PF_* feature flags: baseline ARM64 features plus optional ISA features probed from Linux AT_HWCAP.
     // Accurate probing matters on Qualcomm Oryon (SM8750 / ARMv8.7-A, has LSE2/DP/JSCVT/LRCPC, no SVE)
     // as well as older ARMv8.0-8.2 SoCs.
-    for (int f : {2, 12, 19, 23, 25, 26, 27, 29}) k[kusd::ProcessorFeatures + f] = 1;
+    for (int f : {2, 12, 18, 19, 23, 24, 25, 26, 27, 29}) k[kusd::ProcessorFeatures + f] = 1;
     const unsigned long has = getauxval(AT_HWCAP);
     const unsigned long crypto = HWCAP_AES | HWCAP_PMULL | HWCAP_SHA1 | HWCAP_SHA2;
+#ifndef HWCAP_USCAT
+    constexpr unsigned long HWCAP_USCAT = 1UL << 25;
+#endif
     const struct {
         int flag;
         unsigned long needs;
@@ -142,8 +146,9 @@ static void setup_kusd() {
     *reinterpret_cast<u32*>(k + kusd::ActiveConsoleId) = 1;
     // Spin-wait backoff divides by this; Windows measures it at boot.
     *reinterpret_cast<u16*>(k + kusd::CyclesPerYield) = 10;
-    *reinterpret_cast<u32*>(k + kusd::NumberOfPhysicalPages) =
-        static_cast<u32>(sysconf(_SC_PHYS_PAGES) * (sysconf(_SC_PAGESIZE) / 4096));
+    const u64 phys_pages = static_cast<u64>(sysconf(_SC_PHYS_PAGES)) * (sysconf(_SC_PAGESIZE) / 4096);
+    *reinterpret_cast<u32*>(k + kusd::NumberOfPhysicalPages) = static_cast<u32>(phys_pages);
+    *reinterpret_cast<u64*>(k + kusd::FullNumberOfPhysicalPages) = phys_pages;
     // Programs query QPC thousands of times a second: let ntdll read cntvct_el0 directly when cntfrq_el0 is known.
     *reinterpret_cast<u64*>(k + kusd::QpcFrequency) = performance_frequency();
     k[kusd::QpcShift] = 0;
@@ -500,7 +505,7 @@ static void install_inherited(const BootSpec& spec) {
     *gp<u32>(p + peb::ImageSubsystem) = exe->img.subsystem;
     *gp<u32>(p + peb::ImageSubsystemMajorVersion) = exe->img.subsystem_major;
     *gp<u32>(p + peb::ImageSubsystemMinorVersion) = exe->img.subsystem_minor;
-    *gp<u64>(p + peb::ActiveProcessAffinityMask) = (1ull << g_config.cpus) - 1;
+    *gp<u64>(p + peb::ActiveProcessAffinityMask) = g_config.cpus >= 64 ? ~0ull : (1ull << g_config.cpus) - 1;
     *gp<u32>(p + peb::SessionId) = 1;
 
     // API set schema: the .apiset section of apisetschema.dll.

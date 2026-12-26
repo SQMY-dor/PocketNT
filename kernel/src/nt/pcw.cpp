@@ -41,27 +41,35 @@ constexpr u64 kLarge = 1ull << 0 | 1ull << 1 | 1ull << 2 | 1ull << 4 | 1ull << 5
 
 // Performance is work done against that at the nominal speed, so it has to be summed up over time.
 struct Sum {
-    u64 at = 0, busy = 0;
+    u64 at_ms = 0, busy_ms = 0;
     u64 performance = 0, utility = 0;  // percent times milliseconds
 };
 
 std::vector<Processor> processors() {
     static std::mutex mu;
     static std::vector<Sum> sums;
+    static Sum total_sum;
     std::lock_guard lk(mu);
     auto cpus = cpu_times();
     sums.resize(cpus.size());
-    u64 now = interrupt_time_100ns();
+    const u64 now_ms = interrupt_time_100ns() / 10'000;
     std::vector<Processor> out;
     Processor total;
+    u64 sum_mhz = 0, sum_max_mhz = 0;
     for (size_t i = 0; i < cpus.size(); ++i) {
         const CpuTimes& t = cpus[i];
         Sum& s = sums[i];
-        u64 busy = t.user + t.kernel, percent = t.mhz * 100ull / t.max_mhz;
-        s.performance += (now - s.at) / 10'000 * percent;
-        if (busy > s.busy) s.utility += (busy - s.busy) / 10'000 * percent;
-        s.at = now;
-        s.busy = std::max(s.busy, busy);
+        const u32 max_mhz = t.max_mhz ? t.max_mhz : 2000;
+        const u64 busy = t.user + t.kernel;
+        const u64 busy_ms = busy / 10'000;
+        const u64 percent = t.mhz * 100ull / max_mhz;
+        const u64 dt_ms = now_ms > s.at_ms ? now_ms - s.at_ms : 0;
+        s.performance += dt_ms * percent;
+        if (busy_ms > s.busy_ms) s.utility += (busy_ms - s.busy_ms) * percent;
+        s.at_ms = now_ms;
+        s.busy_ms = std::max(s.busy_ms, busy_ms);
+        sum_mhz += t.mhz;
+        sum_max_mhz += max_mhz;
         Processor p;
         p.name = u"0,";
         for (char c : std::to_string(i)) p.name += static_cast<char16_t>(c);
@@ -71,7 +79,7 @@ std::vector<Processor> processors() {
         p.v[15] = t.idle;
         p.v[17] = t.mhz;
         p.v[18] = percent;
-        p.v[22] = p.v[25] = p.v[27] = p.v[29] = p.v[34] = now / 10'000;
+        p.v[22] = p.v[25] = p.v[27] = p.v[29] = p.v[34] = now_ms;
         p.v[24] = s.performance;
         p.v[26] = p.v[33] = s.utility;
         p.v[28] = busy ? static_cast<u64>(static_cast<double>(s.utility) * static_cast<double>(t.kernel) / static_cast<double>(busy)) : 0;
@@ -79,7 +87,17 @@ std::vector<Processor> processors() {
         for (int k = 0; k < 64; ++k) total.v[k] += p.v[k];
         out.push_back(std::move(p));
     }
-    for (u64& v : total.v) v /= std::max<size_t>(1, cpus.size());
+    const size_t n = std::max<size_t>(1, cpus.size());
+    for (u64& v : total.v) v /= n;
+    // Weight _Total % Processor Performance by aggregate max_mhz so BaseSpeed * (%Perf/100) equals
+    // mean operating MHz across heterogeneous clusters (e.g. SM8750 6x3.53 GHz + 2x4.32 GHz).
+    const u64 total_pct = sum_max_mhz ? (sum_mhz * 100ull / sum_max_mhz) : 100;
+    const u64 total_dt = now_ms > total_sum.at_ms ? now_ms - total_sum.at_ms : 0;
+    total_sum.performance += total_dt * total_pct;
+    total_sum.at_ms = now_ms;
+    total.v[18] = total_pct;
+    total.v[22] = total.v[25] = total.v[27] = total.v[29] = total.v[34] = now_ms;
+    total.v[24] = total_sum.performance;
     total.name = u"0,_Total";
     out.push_back(total);
     total.name = u"_Total";

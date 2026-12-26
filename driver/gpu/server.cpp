@@ -90,6 +90,7 @@ VkInstance g_instance;
 VkPhysicalDevice g_physical;
 VkDevice g_dev;
 VkQueue g_queue;
+u32 g_queue_family = 0;
 VkPhysicalDeviceMemoryProperties g_memory;
 bool g_custom_border = false, g_stream_queries = false;
 VkPhysicalDeviceProperties g_props;
@@ -103,6 +104,7 @@ bool g_divisor = false, g_null = false;
 // rendering, the state in the pipelines, and things with nothing in them where a descriptor would be null.
 bool g_old = false;
 bool g_dma_buf = false;
+bool g_no_cached_readback = false;
 PFN_vkGetMemoryFdPropertiesKHR p_fd_types;
 VkPhysicalDeviceFeatures g_can;
 
@@ -172,21 +174,50 @@ void init_device() {
     VkInstanceCreateInfo ic{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ic.pApplicationInfo = &app;
     VK(vkCreateInstance(&ic, nullptr, &g_instance));
-    u32 n = 1;
-    vkEnumeratePhysicalDevices(g_instance, &n, &g_physical);
+    u32 n = 0;
+    vkEnumeratePhysicalDevices(g_instance, &n, nullptr);
     if (!n) die("no Vulkan device");
+    std::vector<VkPhysicalDevice> devs(n);
+    vkEnumeratePhysicalDevices(g_instance, &n, devs.data());
+    g_physical = devs[0];
+    int best_rank = -1;
+    for (VkPhysicalDevice d : devs) {
+        VkPhysicalDeviceProperties p{};
+        vkGetPhysicalDeviceProperties(d, &p);
+        int rank = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3
+                 : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2
+                 : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU ? 1 : 0;
+        if (rank > best_rank) best_rank = rank, g_physical = d;
+    }
     vkGetPhysicalDeviceProperties(g_physical, &g_props);
     if (g_probe) {
         auto v = g_props.apiVersion;
-        printf("gpu %s\nvulkan %u.%u.%u\ndriver %x\n", g_props.deviceName, VK_API_VERSION_MAJOR(v), VK_API_VERSION_MINOR(v),
-               VK_API_VERSION_PATCH(v), g_props.driverVersion);
+        printf("gpu %s\nvendor %x\ndevice %x\nvulkan %u.%u.%u\ndriver %x\n", g_props.deviceName, g_props.vendorID, g_props.deviceID,
+               VK_API_VERSION_MAJOR(v), VK_API_VERSION_MINOR(v), VK_API_VERSION_PATCH(v), g_props.driverVersion);
         fflush(stdout);  // it may crash after this
     } else if (g_verbose) {
         auto v = g_props.apiVersion;
-        log("[gpu] %s, Vulkan %u.%u.%u, driver %x", g_props.deviceName, VK_API_VERSION_MAJOR(v), VK_API_VERSION_MINOR(v),
-            VK_API_VERSION_PATCH(v), g_props.driverVersion);
+        log("[gpu] %s (%04x:%04x), Vulkan %u.%u.%u, driver %x", g_props.deviceName, g_props.vendorID, g_props.deviceID,
+            VK_API_VERSION_MAJOR(v), VK_API_VERSION_MINOR(v), VK_API_VERSION_PATCH(v), g_props.driverVersion);
     }
     if (g_props.apiVersion < VK_API_VERSION_1_1) die("Vulkan is older than 1.1", int(g_props.apiVersion));
+    u32 qn = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(g_physical, &qn, nullptr);
+    std::vector<VkQueueFamilyProperties> qprops(qn);
+    vkGetPhysicalDeviceQueueFamilyProperties(g_physical, &qn, qprops.data());
+    bool found_queue = false;
+    for (VkQueueFlags need : {VkQueueFlags(VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT),
+                              VkQueueFlags(VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)}) {
+        for (u32 i = 0; i < qn; ++i)
+            if (qprops[i].queueCount && (qprops[i].queueFlags & need) == need) {
+                g_queue_family = i;
+                found_queue = true;
+                break;
+            }
+        if (found_queue) break;
+    }
+    if (!found_queue) die("no graphics/compute queue family");
+
     const bool new_api = g_props.apiVersion >= VK_API_VERSION_1_3;
     g_old = !new_api || getenv("POCKETNT_GPU_OLD");
     vkGetPhysicalDeviceMemoryProperties(g_physical, &g_memory);
@@ -208,42 +239,52 @@ void init_device() {
         return false;
     };
     if (want("VK_KHR_external_memory_fd")) g_dma_buf = want("VK_EXT_external_memory_dma_buf");
-    if (g_verbose) log("[gpu] %s, %u vertex bindings", g_props.deviceName, g_props.limits.maxVertexInputBindings);
-    VkPhysicalDeviceVulkan13Features v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-    VkPhysicalDeviceVulkan12Features v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &v13};
-    VkPhysicalDeviceVulkan11Features v11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &v12};
-    VkPhysicalDeviceFeatures2 f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &v11};
-    void** tail = &v13.pNext;
-    VkPhysicalDeviceShaderDrawParametersFeatures draw{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES};
-    VkPhysicalDeviceHostQueryResetFeatures reset{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES, &draw};
-    VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures demote{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES, &reset};
+    if (g_verbose) log("[gpu] %s, %u vertex bindings, queue family %u", g_props.deviceName, g_props.limits.maxVertexInputBindings, g_queue_family);
+
+    // Query supported features into avail_*, then enable only what PocketNT and dxbc.cpp actually use.
+    VkPhysicalDeviceVulkan13Features avail_v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    VkPhysicalDeviceVulkan12Features avail_v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &avail_v13};
+    VkPhysicalDeviceVulkan11Features avail_v11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &avail_v12};
+    VkPhysicalDeviceFeatures2 avail_f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &avail_v11};
+    void** avail_tail = &avail_v13.pNext;
+    VkPhysicalDeviceShaderDrawParametersFeatures avail_draw{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES};
+    VkPhysicalDeviceHostQueryResetFeatures avail_reset{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES, &avail_draw};
+    VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures avail_demote{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES, &avail_reset};
+    bool has_demote = false;
     if (!new_api) {  // what the newer versions took in
-        f.pNext = &demote;
-        tail = &draw.pNext;
+        avail_f.pNext = &avail_demote;
+        avail_tail = &avail_draw.pNext;
         const bool in_1_2 = g_props.apiVersion >= VK_API_VERSION_1_2;  // which took in all but the last
         for (const char* name : {"VK_KHR_shader_float_controls", "VK_KHR_spirv_1_4", "VK_EXT_host_query_reset"})
             if (!want(name) && !in_1_2) die(name);
-        if (!want("VK_EXT_shader_demote_to_helper_invocation")) f.pNext = &reset;
+        has_demote = want("VK_EXT_shader_demote_to_helper_invocation");
+        if (!has_demote) avail_f.pNext = &avail_reset;
         want("VK_KHR_sampler_mirror_clamp_to_edge");
         want("VK_EXT_shader_viewport_index_layer");
         dxbc::write_older();
         dxbc::check_buffers();
     }
-    VkPhysicalDeviceTransformFeedbackFeaturesEXT xfb{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT};
-    VkPhysicalDeviceRobustness2FeaturesEXT robust{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
-    VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT divisor{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT};
-    VkPhysicalDeviceMaintenance5FeaturesKHR m5{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
-    VkPhysicalDevice4444FormatsFeaturesEXT f4444{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT};
-    auto chain = [&](auto& s) { *tail = &s, tail = &s.pNext; };
-    bool has_xfb = want("VK_EXT_transform_feedback");
-    if (has_xfb) chain(xfb);
-    if (want("VK_EXT_robustness2")) chain(robust);
-    if (want("VK_EXT_vertex_attribute_divisor") || want("VK_KHR_vertex_attribute_divisor")) chain(divisor);
-    if (want("VK_KHR_maintenance5")) chain(m5);
-    if (want("VK_EXT_4444_formats")) chain(f4444);
-    VkPhysicalDeviceCustomBorderColorFeaturesEXT border{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
-    if (want("VK_EXT_custom_border_color")) chain(border);
-    vkGetPhysicalDeviceFeatures2(g_physical, &f);
+    VkPhysicalDeviceTransformFeedbackFeaturesEXT avail_xfb{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT};
+    VkPhysicalDeviceRobustness2FeaturesEXT avail_robust{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
+    VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT avail_divisor{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT};
+    VkPhysicalDeviceMaintenance5FeaturesKHR avail_m5{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
+    VkPhysicalDevice4444FormatsFeaturesEXT avail_f4444{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT};
+    VkPhysicalDeviceCustomBorderColorFeaturesEXT avail_border{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
+    auto chain_to = [](void**& t, auto& s) { *t = &s, t = &s.pNext; };
+    const bool has_xfb = want("VK_EXT_transform_feedback");
+    const bool has_robust = want("VK_EXT_robustness2");
+    const bool has_divisor = want("VK_EXT_vertex_attribute_divisor") || want("VK_KHR_vertex_attribute_divisor");
+    const bool has_m5 = new_api && want("VK_KHR_maintenance5");
+    const bool has_4444 = want("VK_EXT_4444_formats");
+    const bool has_border = want("VK_EXT_custom_border_color");
+    if (has_xfb) chain_to(avail_tail, avail_xfb);
+    if (has_robust) chain_to(avail_tail, avail_robust);
+    if (has_divisor) chain_to(avail_tail, avail_divisor);
+    if (has_m5) chain_to(avail_tail, avail_m5);
+    if (has_4444) chain_to(avail_tail, avail_f4444);
+    if (has_border) chain_to(avail_tail, avail_border);
+    vkGetPhysicalDeviceFeatures2(g_physical, &avail_f);
+
     bool draws_streamed = false;
     if (has_xfb) {
         VkPhysicalDeviceTransformFeedbackPropertiesEXT xp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT};
@@ -252,40 +293,128 @@ void init_device() {
         g_stream_queries = xp.transformFeedbackQueries;
         draws_streamed = xp.transformFeedbackDraw;
     }
-    g_custom_border = border.customBorderColors && border.customBorderColorWithoutFormat;
-    g_divisor = divisor.vertexAttributeInstanceRateDivisor && !lacks("divisor");
-    g_null = robust.nullDescriptor && !lacks("null");
-    if (!v13.dynamicRendering) g_old = true;
-    if (!new_api && !reset.hostQueryReset) die("queries cannot be reset");
-    if ((new_api ? !v13.shaderDemoteToHelperInvocation : !demote.shaderDemoteToHelperInvocation) || lacks("demote")) dxbc::kill_pixels();
+    g_custom_border = avail_border.customBorderColors && avail_border.customBorderColorWithoutFormat;
+    g_divisor = avail_divisor.vertexAttributeInstanceRateDivisor && !lacks("divisor");
+    g_null = avail_robust.nullDescriptor && !lacks("null");
+    if (!avail_v13.dynamicRendering) g_old = true;
+    if (new_api ? !avail_v12.hostQueryReset : !avail_reset.hostQueryReset) die("queries cannot be reset");
+    if ((new_api ? !avail_v13.shaderDemoteToHelperInvocation : !avail_demote.shaderDemoteToHelperInvocation) || lacks("demote")) dxbc::kill_pixels();
     const bool tell = g_probe || g_verbose;  // not into the output of every program
     if (tell && (g_old || !g_null)) log("[gpu] %s, null descriptors %u", g_old ? "as for Vulkan 1.1" : "dynamic rendering", g_null);
-    f.features.robustBufferAccess = VK_FALSE;  // the arenas are the process's own memory
-    robust.robustBufferAccess2 = VK_FALSE;
-    robust.robustImageAccess2 = VK_FALSE;
-    f.features.pipelineStatisticsQuery = VK_FALSE;
+
+    // Explicit opt-in of only the features we use (avoids enabling unused driver paths such as protectedMemory,
+    // bufferDeviceAddress, sparseBinding, robustBufferAccess/robustImageAccess, or vulkanMemoryModel on Adreno 830).
+    VkPhysicalDeviceFeatures2 enable_f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    auto& ef = enable_f.features;
+    const auto& af = avail_f.features;
+    ef.fullDrawIndexUint32 = af.fullDrawIndexUint32;
+    ef.imageCubeArray = af.imageCubeArray;
+    ef.independentBlend = af.independentBlend;
+    ef.geometryShader = af.geometryShader;
+    ef.tessellationShader = af.tessellationShader;
+    ef.sampleRateShading = af.sampleRateShading;
+    ef.dualSrcBlend = af.dualSrcBlend;
+    ef.drawIndirectFirstInstance = af.drawIndirectFirstInstance;
+    ef.depthClamp = af.depthClamp;
+    ef.depthBiasClamp = af.depthBiasClamp;
+    ef.fillModeNonSolid = af.fillModeNonSolid;
+    ef.samplerAnisotropy = af.samplerAnisotropy;
+    ef.textureCompressionBC = af.textureCompressionBC;
+    ef.occlusionQueryPrecise = af.occlusionQueryPrecise;
+    ef.vertexPipelineStoresAndAtomics = af.vertexPipelineStoresAndAtomics;
+    ef.fragmentStoresAndAtomics = af.fragmentStoresAndAtomics;
+    ef.shaderImageGatherExtended = af.shaderImageGatherExtended;
+    ef.shaderStorageImageExtendedFormats = af.shaderStorageImageExtendedFormats;
+    ef.shaderStorageImageWriteWithoutFormat = af.shaderStorageImageWriteWithoutFormat;
+    ef.shaderClipDistance = af.shaderClipDistance;
+    ef.shaderCullDistance = af.shaderCullDistance;
+    ef.multiViewport = af.multiViewport;
+
+    VkPhysicalDeviceVulkan11Features enable_v11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+    VkPhysicalDeviceVulkan12Features enable_v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceVulkan13Features enable_v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    VkPhysicalDeviceShaderDrawParametersFeatures enable_draw{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES};
+    VkPhysicalDeviceHostQueryResetFeatures enable_reset{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES};
+    VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures enable_demote{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES};
+    VkPhysicalDeviceTransformFeedbackFeaturesEXT enable_xfb{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT};
+    VkPhysicalDeviceRobustness2FeaturesEXT enable_robust{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
+    VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT enable_divisor{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT};
+    VkPhysicalDeviceMaintenance5FeaturesKHR enable_m5{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
+    VkPhysicalDevice4444FormatsFeaturesEXT enable_f4444{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT};
+    VkPhysicalDeviceCustomBorderColorFeaturesEXT enable_border{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
+
+    void** enable_tail = &enable_f.pNext;
     if (new_api) {
-        // Avoid enabling unused driver paths that add overhead or alter memory management (e.g. Adreno 830).
-        v11.protectedMemory = VK_FALSE;
-        v12.bufferDeviceAddressCaptureReplay = VK_FALSE;
-        v13.robustImageAccess = VK_FALSE;
+        enable_v11.shaderDrawParameters = avail_v11.shaderDrawParameters;
+        enable_v12.hostQueryReset = avail_v12.hostQueryReset;
+        enable_v12.samplerMirrorClampToEdge = avail_v12.samplerMirrorClampToEdge;
+        enable_v12.shaderOutputViewportIndex = avail_v12.shaderOutputViewportIndex;
+        enable_v12.shaderOutputLayer = avail_v12.shaderOutputLayer;
+        enable_v13.dynamicRendering = avail_v13.dynamicRendering;
+        enable_v13.shaderDemoteToHelperInvocation = avail_v13.shaderDemoteToHelperInvocation;
+        chain_to(enable_tail, enable_v11);
+        chain_to(enable_tail, enable_v12);
+        chain_to(enable_tail, enable_v13);
+    } else {
+        enable_draw.shaderDrawParameters = avail_draw.shaderDrawParameters;
+        enable_reset.hostQueryReset = avail_reset.hostQueryReset;
+        enable_demote.shaderDemoteToHelperInvocation = avail_demote.shaderDemoteToHelperInvocation;
+        if (has_demote) chain_to(enable_tail, enable_demote);
+        chain_to(enable_tail, enable_reset);
+        chain_to(enable_tail, enable_draw);
     }
-    g_can = f.features;
+    if (has_xfb) {
+        enable_xfb.transformFeedback = avail_xfb.transformFeedback;
+        enable_xfb.geometryStreams = avail_xfb.geometryStreams;
+        chain_to(enable_tail, enable_xfb);
+    }
+    if (has_robust) {
+        enable_robust.nullDescriptor = avail_robust.nullDescriptor;
+        chain_to(enable_tail, enable_robust);
+    }
+    if (has_divisor) {
+        enable_divisor.vertexAttributeInstanceRateDivisor = avail_divisor.vertexAttributeInstanceRateDivisor;
+        enable_divisor.vertexAttributeInstanceRateZeroDivisor = avail_divisor.vertexAttributeInstanceRateZeroDivisor;
+        chain_to(enable_tail, enable_divisor);
+    }
+    if (has_m5) {
+        enable_m5.maintenance5 = avail_m5.maintenance5;
+        chain_to(enable_tail, enable_m5);
+    }
+    if (has_4444) {
+        enable_f4444.formatA4R4G4B4 = avail_f4444.formatA4R4G4B4;
+        chain_to(enable_tail, enable_f4444);
+    }
+    if (has_border) {
+        enable_border.customBorderColors = avail_border.customBorderColors;
+        enable_border.customBorderColorWithoutFormat = avail_border.customBorderColorWithoutFormat;
+        chain_to(enable_tail, enable_border);
+    }
+
+    g_can = enable_f.features;
     float priority = 1;
     VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+    q.queueFamilyIndex = g_queue_family;
     q.queueCount = 1;
     q.pQueuePriorities = &priority;
-    VkDeviceCreateInfo dc{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f};
+    VkDeviceCreateInfo dc{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &enable_f};
     dc.queueCreateInfoCount = 1;
     dc.pQueueCreateInfos = &q;
     dc.enabledExtensionCount = u32(use.size());
     dc.ppEnabledExtensionNames = use.data();
     VK(vkCreateDevice(g_physical, &dc, nullptr, &g_dev));
-    vkGetDeviceQueue(g_dev, 0, 0, &g_queue);
+    vkGetDeviceQueue(g_dev, g_queue_family, 0, &g_queue);
     later_vk::load();
+    if (!vkResetQueryPool) die("no vkResetQueryPool");
+    if (!g_old && (!vkCmdBeginRendering || !vkCmdEndRendering || !vkCmdSetViewportWithCount || !vkCmdSetScissorWithCount ||
+                   !vkCmdSetCullMode || !vkCmdSetFrontFace || !vkCmdSetDepthTestEnable || !vkCmdSetDepthWriteEnable ||
+                   !vkCmdSetDepthCompareOp || !vkCmdSetStencilTestEnable || !vkCmdSetStencilOp || !vkCmdBindVertexBuffers2)) {
+        g_old = true;
+        if (tell) log("[gpu] missing Vulkan 1.3 dynamic entrypoints, falling back to Vulkan 1.1 path");
+    }
     auto proc = [&](auto& p, const char* name) { p = reinterpret_cast<std::remove_reference_t<decltype(p)>>(vkGetDeviceProcAddr(g_dev, name)); };
     proc(p_fd, "vkGetMemoryFdKHR");
-    if (has_xfb && xfb.transformFeedback) {
+    if (has_xfb && enable_xfb.transformFeedback) {
         proc(p_bind_xfb, "vkCmdBindTransformFeedbackBuffersEXT");
         proc(p_begin_xfb, "vkCmdBeginTransformFeedbackEXT");
         proc(p_end_xfb, "vkCmdEndTransformFeedbackEXT");
@@ -315,7 +444,7 @@ void init_device() {
         Format x = format_of(i);
         u8 r = 0;
         VkFormatProperties p{}, d{};
-        if (x.color && (x.color != VK_FORMAT_A8_UNORM_KHR || m5.maintenance5)) vkGetPhysicalDeviceFormatProperties(g_physical, x.color, &p);
+        if (x.color && (x.color != VK_FORMAT_A8_UNORM_KHR || enable_m5.maintenance5)) vkGetPhysicalDeviceFormatProperties(g_physical, x.color, &p);
         if (x.depth) vkGetPhysicalDeviceFormatProperties(g_physical, x.depth, &d);
         auto o = p.optimalTilingFeatures | (x.color ? 0 : d.optimalTilingFeatures);
         if (o & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) r |= Sampled;
@@ -331,27 +460,37 @@ void init_device() {
     }
     auto s = g_props.limits.framebufferColorSampleCounts & g_props.limits.framebufferDepthSampleCounts;
     g_header->max_samples = s & 0xE;
-    g_header->timestamp_frequency = u64(1e9 / g_props.limits.timestampPeriod);
+    g_header->timestamp_frequency = g_props.limits.timestampPeriod > 0 ? u64(1e9 / g_props.limits.timestampPeriod) : 0;
 }
 
 // ---- memory ----
 
 struct Arena {
-    VkDeviceMemory memory;
-    VkBuffer buffer;
-    u8* map;
-    u64 size;
-    bool cached;
+    VkDeviceMemory memory = {};
+    VkBuffer buffer = {};
+    u8* map = nullptr;
+    u64 size = 0;
+    VkMemoryPropertyFlags mem_flags = 0;
+    bool cached = false;
+    bool mmap_owned = false;
 };
 std::mutex g_arena_mu;
 Arena g_arenas[1024];
 std::atomic<u32> g_arena_count{0};
 
+void destroy_arena(Arena& a) {
+    if (a.mmap_owned && a.map) munmap(a.map, a.size);
+    if (a.buffer) vkDestroyBuffer(g_dev, a.buffer, nullptr);
+    if (a.memory) vkFreeMemory(g_dev, a.memory, nullptr);  // also unmaps vkMapMemory mapping
+    a = {};
+}
+
 // Linux' own memory, for drivers that import memory but export none (Mali). What is not cached needs no flushing,
 // although Vulkan may have only a cached type for it. Since Linux 5.10 there is a file for each kind of memory, before
 // it was all /dev/ion (this interface of it is that of Linux 4.12). Says whether what it got is cached.
 int linux_memory(u64 size, bool& cached) {
-    size = (size + 0xFFF) & ~u64(0xFFF);
+    static const u64 page = static_cast<u64>(std::max<long>(sysconf(_SC_PAGESIZE), 4096));
+    size = (size + page - 1) & ~(page - 1);
     struct {
         u64 size;
         u32 fd, fd_flags;
@@ -399,139 +538,219 @@ enum Way : u32 {
     kWays
 };
 constexpr const char* kWayNames[] = {"exported", "plain", "dmabuf", "imported"};
+u32 g_memory_way = kWays;  // the first that works is the one from then on; only one thread calls make_arena
 
 int share_memory(const ArenaRequest& q, Way way, Arena& a, const char*& why) {
     const auto handle = way >= DmaBuf ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+    const bool want_cached = q.kind == Readback && !g_no_cached_readback;
     a = {};
-    a.size = q.size;
-    a.cached = q.kind == Readback;
-    int fd = -1;
-    auto fail = [&](const char* reason) {
-        why = reason;
-        if (a.map) munmap(a.map, q.size);
-        if (a.buffer) vkDestroyBuffer(g_dev, a.buffer, nullptr);
-        if (a.memory) vkFreeMemory(g_dev, a.memory, nullptr);  // and what is mapped of it
-        if (fd >= 0) close(fd);
-        a = {};
-        return -1;
-    };
-    if (way >= DmaBuf && !g_dma_buf) return fail("no VK_EXT_external_memory_dma_buf");
-    if (way == Imported && !p_fd_types) return fail("no vkGetMemoryFdPropertiesKHR");
+    if (way >= DmaBuf && !g_dma_buf) return why = "no VK_EXT_external_memory_dma_buf", -1;
+    if (way == Imported && !p_fd_types) return why = "no vkGetMemoryFdPropertiesKHR", -1;
 
     VkExternalMemoryBufferCreateInfo xb{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, nullptr, VkExternalMemoryHandleTypeFlags(handle)};
     VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, way == Plain ? nullptr : &xb, 0, q.size, 0x1FF};
     if (p_begin_xfb) bc.usage |= VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT | VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT;
-    if (way == Exported || way == DmaBuf) {
+
+    VkExternalMemoryFeatureFlags ext_features = 0;
+    if (way != Plain) {
         VkPhysicalDeviceExternalBufferInfo eq{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO, nullptr, 0, bc.usage, handle};
         VkExternalBufferProperties ep{VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
         vkGetPhysicalDeviceExternalBufferProperties(g_physical, &eq, &ep);
-        if (!(ep.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT))
-            return fail("handle type is not exportable");
+        ext_features = ep.externalMemoryProperties.externalMemoryFeatures;
+        // Log diagnostically only: some Adreno drivers omit EXPORTABLE_BIT for combined usage flags even when export succeeds.
+        if ((way == Exported || way == DmaBuf) && !(ext_features & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) && (g_probe || g_verbose))
+            log("[gpu] memory, %s: externalMemoryFeatures=%x lacks EXPORTABLE_BIT (trying anyway)", kWayNames[way], u32(ext_features));
     }
-    if (vkCreateBuffer(g_dev, &bc, nullptr, &a.buffer)) return a.buffer = {}, fail("no such buffer");
-    VkMemoryRequirements r;
-    vkGetBufferMemoryRequirements(g_dev, a.buffer, &r);
-    // Shared memory has to be the buffer's own: Adreno refuses to bind a share of a larger block
-    // (VK_ERROR_INVALID_EXTERNAL_HANDLE), as Vulkan lets a driver do that says DEDICATED_ONLY.
-    VkMemoryDedicatedAllocateInfo own{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, nullptr, VK_NULL_HANDLE, a.buffer};
-    VkExportMemoryAllocateInfo xa{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, &own, VkExternalMemoryHandleTypeFlags(handle)};
-    VkImportMemoryFdInfoKHR xi{VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, nullptr, handle, -1};
-    VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &xa, r.size, 0};
+
+    VkBuffer probe_buf{};
+    if (vkCreateBuffer(g_dev, &bc, nullptr, &probe_buf)) return why = "no such buffer", -1;
+    VkMemoryRequirements r{};
+    vkGetBufferMemoryRequirements(g_dev, probe_buf, &r);
+    vkDestroyBuffer(g_dev, probe_buf, nullptr);
+
+    int import_fd = -1;
     bool snooped = false;  // cached, and Vulkan has to say that the GPU sees to it
+    u64 alloc_size = r.size;
     if (way == Imported) {
-        ma.pNext = &xi;
-        VkPhysicalDeviceExternalBufferInfo eq{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO, nullptr, 0, bc.usage, handle};
-        VkExternalBufferProperties ep{VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
-        vkGetPhysicalDeviceExternalBufferProperties(g_physical, &eq, &ep);
-        if (ep.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) xi.pNext = &own;
-        ma.allocationSize = std::max<u64>(r.size, q.size);
-        bool cached = a.cached;
-        fd = linux_memory(ma.allocationSize, cached);
-        if (fd < 0) return fail("Linux gives no memory");
-        snooped = cached && !a.cached;
+        alloc_size = std::max<u64>(r.size, q.size);
+        bool cached = want_cached;
+        import_fd = linux_memory(alloc_size, cached);
+        if (import_fd < 0) return why = "Linux gives no memory", -1;
+        snooped = cached && !want_cached;
         VkMemoryFdPropertiesKHR fp{VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR};
-        if (p_fd_types(g_dev, handle, fd, &fp)) return fail("the driver does not know Linux' memory");
+        if (p_fd_types(g_dev, handle, import_fd, &fp)) {
+            close(import_fd);
+            return why = "the driver does not know Linux' memory", -1;
+        }
         r.memoryTypeBits &= fp.memoryTypeBits;
     }
-    // Cached memory is quicker to read back, when there is any for the buffer. Prefer hardware-coherent
-    // cached types first (e.g. Adreno 830 type 6/7) before non-coherent cached (type 3), then coherent uncached.
+
+    // Build ordered, deduplicated memory type candidates so if a cached type fails export/mmap/coherency
+    // (e.g. Adreno 830 type 6/7 or type 3), we automatically fall back to uncached coherent within the same Way.
     constexpr u32 kSeen = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, kSame = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, kCached = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-    u32 t = ~0u;
-    if (a.cached) t = find_memory(r.memoryTypeBits, kSeen | kSame | kCached);
-    if (t == ~0u && a.cached) t = find_memory(r.memoryTypeBits, kSeen | kCached);
-    if (t == ~0u) t = find_memory(r.memoryTypeBits, kSeen | kSame, kCached);
-    if (t == ~0u && way == Imported && !snooped) t = find_memory(r.memoryTypeBits, kSeen);
-    if (t == ~0u) return fail("no memory that the processor sees");
-    if (g_memory.memoryTypes[t].propertyFlags & kSame) a.cached = false;
-    ma.memoryTypeIndex = t;
-    if (way == Imported) xi.fd = dup(fd);  // the driver's, once it has taken the memory
-    if (VkResult e = vkAllocateMemory(g_dev, &ma, nullptr, &a.memory)) {
-        if (xi.fd >= 0) close(xi.fd);
-        a.memory = {};
-        log("[gpu] vkAllocateMemory %d", e);
-        return fail("the driver gives or takes no memory");
+    std::vector<u32> candidates;
+    auto add_types = [&](VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid) {
+        for (u32 i = 0; i < g_memory.memoryTypeCount; ++i) {
+            auto f = g_memory.memoryTypes[i].propertyFlags;
+            if (!(r.memoryTypeBits >> i & 1) || (f & want) != want) continue;
+            if (f & (avoid | VK_MEMORY_PROPERTY_PROTECTED_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT)) continue;
+            if (std::find(candidates.begin(), candidates.end(), i) == candidates.end()) candidates.push_back(i);
+        }
+    };
+    if (want_cached) {
+        add_types(kSeen | kSame | kCached, 0);
+        add_types(kSeen | kCached, kSame);
     }
-    if (vkBindBufferMemory(g_dev, a.buffer, a.memory, 0)) return fail("the memory does not fit the buffer");
-    void* m = nullptr;
-    if (way != Imported) {
-        VkMemoryGetFdInfoKHR gi{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, nullptr, a.memory, handle};
-        if (p_fd(g_dev, &gi, &fd)) return fd = -1, fail("the memory has no file");
+    add_types(kSeen | kSame, kCached);
+    add_types(kSeen | kSame, 0);
+    if (way == Imported && !snooped) add_types(kSeen, 0);
+    if (candidates.empty()) {
+        if (import_fd >= 0) close(import_fd);
+        return why = "no memory that the processor sees", -1;
     }
-    // Flushing is Vulkan's, and only for memory that it has mapped. Otherwise the file is mapped, as in the program.
-    if ((way != Imported || a.cached) && vkMapMemory(g_dev, a.memory, 0, VK_WHOLE_SIZE, 0, &m)) return fail("the memory cannot be mapped");
-    void* other = mmap(nullptr, q.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (other == MAP_FAILED) return fail("the file cannot be mapped");
-    if (!m) {
-        a.map = static_cast<u8*>(other);
+
+    for (u32 t : candidates) {
+        const VkMemoryPropertyFlags flags = g_memory.memoryTypes[t].propertyFlags;
+        const bool need_flush = want_cached && !(flags & kSame);
+        Arena cand{};
+        cand.size = q.size;
+        cand.mem_flags = flags;
+        cand.cached = need_flush;
+        int fd = -1;
+        auto drop = [&](const char* reason) {
+            why = reason;
+            if (g_probe || g_verbose)
+                log("[gpu] memory, %s type %u (flags %x): %s", kWayNames[way], t, u32(flags), reason);
+            destroy_arena(cand);
+            if (way != Imported && fd >= 0) close(fd);
+        };
+
+        if (vkCreateBuffer(g_dev, &bc, nullptr, &cand.buffer)) {
+            cand.buffer = {};
+            drop("no such buffer");
+            continue;
+        }
+        // Shared memory has to be the buffer's own: Adreno refuses to bind a share of a larger block
+        // (VK_ERROR_INVALID_EXTERNAL_HANDLE), as Vulkan lets a driver do that says DEDICATED_ONLY.
+        VkMemoryDedicatedAllocateInfo own{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, nullptr, VK_NULL_HANDLE, cand.buffer};
+        VkExportMemoryAllocateInfo xa{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, &own, VkExternalMemoryHandleTypeFlags(handle)};
+        VkImportMemoryFdInfoKHR xi{VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, nullptr, handle, -1};
+        VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &xa, alloc_size, t};
+        if (way == Imported) {
+            ma.pNext = &xi;
+            if (ext_features & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) xi.pNext = &own;
+            xi.fd = dup(import_fd);  // the driver's, once it has taken the memory
+            if (xi.fd < 0) {
+                drop("dup failed");
+                continue;
+            }
+        }
+        if (VkResult e = vkAllocateMemory(g_dev, &ma, nullptr, &cand.memory)) {
+            if (xi.fd >= 0) close(xi.fd);
+            cand.memory = {};
+            if (g_probe || g_verbose) log("[gpu] vkAllocateMemory type %u: %d", t, e);
+            drop("the driver gives or takes no memory");
+            continue;
+        }
+        if (vkBindBufferMemory(g_dev, cand.buffer, cand.memory, 0)) {
+            drop("the memory does not fit the buffer");
+            continue;
+        }
+        if (way == Imported) {
+            fd = import_fd;
+        } else {
+            VkMemoryGetFdInfoKHR gi{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, nullptr, cand.memory, handle};
+            if (p_fd(g_dev, &gi, &fd)) {
+                fd = -1;
+                drop("the memory has no file");
+                continue;
+            }
+        }
+        void* m = nullptr;
+        // Flushing is Vulkan's, and only for memory that it has mapped. Otherwise the file is mapped, as in the program.
+        if ((way != Imported || need_flush) && vkMapMemory(g_dev, cand.memory, 0, VK_WHOLE_SIZE, 0, &m)) {
+            drop("the memory cannot be mapped");
+            continue;
+        }
+        void* other = mmap(nullptr, q.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (other == MAP_FAILED) {
+            drop("the file cannot be mapped");
+            continue;
+        }
+        if (!m) {
+            cand.map = static_cast<u8*>(other);
+            cand.mmap_owned = true;
+            if (g_probe || g_verbose)
+                log("[gpu] arena kind %u via %s (type %u, flags %x)", q.kind, kWayNames[way], t, u32(flags));
+            a = cand;
+            return fd;
+        }
+        // Verify both directions (here -> there and there -> here) without manual flushing for HOST_COHERENT types,
+        // catching both offset headers and Cached-vs-WriteCombine PTE mismatches between vkMapMemory and mmap(fd).
+        auto *here = static_cast<volatile u32*>(m), *there = static_cast<volatile u32*>(other);
+        bool same = true;
+        const u64 last = q.size / 4 - 1;
+        VkMappedMemoryRange all{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, cand.memory, 0, VK_WHOLE_SIZE};
+        for (u64 at : {u64(0), last / 2, last}) {
+            const u32 p1 = 0x504E5400u + u32(at);
+            here[at] = p1;
+            if (need_flush) vkFlushMappedMemoryRanges(g_dev, 1, &all);
+            __sync_synchronize();
+            same &= there[at] == p1;
+
+            const u32 p2 = 0xA55A0000u ^ u32(at);
+            there[at] = p2;
+            __sync_synchronize();
+            if (need_flush) vkInvalidateMappedMemoryRanges(g_dev, 1, &all);
+            same &= here[at] == p2;
+
+            here[at] = 0;
+        }
+        munmap(other, q.size);
+        if (!same) {
+            drop("the file is other memory");
+            continue;
+        }
+        if (need_flush) {  // or what was just written comes out of the processor's cache later, over what the GPU wrote
+            if (vkFlushMappedMemoryRanges(g_dev, 1, &all) || vkInvalidateMappedMemoryRanges(g_dev, 1, &all)) {
+                drop("the memory cannot be flushed");
+                continue;
+            }
+        }
+        if (g_probe || g_verbose)
+            log("[gpu] arena kind %u via %s (type %u, flags %x)", q.kind, kWayNames[way], t, u32(flags));
+        cand.map = static_cast<u8*>(m);
+        a = cand;
         return fd;
     }
-    // Is it the same memory? The file of some drivers has something of their own at the start.
-    auto *here = static_cast<volatile u32*>(m), *there = static_cast<volatile u32*>(other);
-    bool same = true;
-    const u64 last = q.size / 4 - 1;
-    VkMappedMemoryRange all{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, a.memory, 0, VK_WHOLE_SIZE};
-    for (u64 at : {u64(0), last / 2, last}) {
-        here[at] = 0x504E5400 + u32(at);
-        if (a.cached) vkFlushMappedMemoryRanges(g_dev, 1, &all);
-        __sync_synchronize();
-        same &= there[at] == 0x504E5400 + u32(at);
-        here[at] = 0;
-    }
-    munmap(other, q.size);
-    if (!same) return fail("the file is other memory");
-    if (a.cached) {  // or what was just written comes out of the processor's cache later, over what the GPU wrote
-        if (vkFlushMappedMemoryRanges(g_dev, 1, &all) || vkInvalidateMappedMemoryRanges(g_dev, 1, &all)) return fail("the memory cannot be flushed");
-    }
-    if (g_probe || g_verbose)
-        log("[gpu] arena kind %u via %s (type %u, flags %x)", q.kind, kWayNames[way], t, u32(g_memory.memoryTypes[t].propertyFlags));
-    a.map = static_cast<u8*>(m);
-    return fd;
+    if (import_fd >= 0) close(import_fd);
+    return -1;
 }
 
 int make_arena(const ArenaRequest& q) {
-    static u32 way = kWays;  // the first that works is the one from then on; only one thread comes here
     if (q.size < 4) return -1;
     Arena a;
     const char* why = "";
     int fd = -1;
-    if (way != kWays) {
-        fd = share_memory(q, Way(way), a, why);
+    if (g_memory_way != kWays) {
+        fd = share_memory(q, Way(g_memory_way), a, why);
         if (fd < 0) log("[gpu] no memory of %llu bytes: %s", static_cast<unsigned long long>(q.size), why);
     } else {
         const char* wanted = getenv("POCKETNT_GPU_MEMORY");
         for (u32 w = 0; w < kWays && fd < 0; ++w) {
             if (wanted && strcmp(wanted, kWayNames[w])) continue;
             fd = share_memory(q, Way(w), a, why);
-            if (fd >= 0) way = w;
+            if (fd >= 0) g_memory_way = w;
             else if (g_probe || g_verbose) log("[gpu] memory, %s: %s", kWayNames[w], why);
         }
-        if (fd >= 0 && (g_probe || g_verbose)) log("[gpu] memory is %s", kWayNames[way]);
+        if (fd >= 0 && (g_probe || g_verbose)) log("[gpu] memory is %s", kWayNames[g_memory_way]);
     }
     if (fd < 0) return -1;
     std::lock_guard lk(g_arena_mu);
     u32 n = g_arena_count;
     if (n >= std::size(g_arenas) - 1) {  // the arena stays: this is the end of what a program can have
         close(fd);
+        destroy_arena(a);
         return -1;
     }
     g_arenas[n + 1] = a;  // number 0 is none
@@ -819,6 +1038,7 @@ void start_submission() {
     if (!s) {
         s = new Submission;
         VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pi.queueFamilyIndex = g_queue_family;
         VK(vkCreateCommandPool(g_dev, &pi, nullptr, &s->pool));
         VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, s->pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
         VK(vkAllocateCommandBuffers(g_dev, &ai, &s->cmd));
@@ -2244,7 +2464,7 @@ VkSampler make_sampler(const SamplerCmd& c) {
     i.minFilter = (c.filter & 0x10) || aniso ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     i.magFilter = (c.filter & 0x4) || aniso ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     i.mipmapMode = (c.filter & 0x1) || aniso ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
-    i.anisotropyEnable = aniso;
+    i.anisotropyEnable = aniso && g_can.samplerAnisotropy;
     i.maxAnisotropy = std::clamp(float(c.anisotropy), 1.f, g_props.limits.maxSamplerAnisotropy);
     static constexpr VkSamplerAddressMode kModes[] = {VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT,
                                                       VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE};
@@ -2712,14 +2932,6 @@ void run(const Command* c) {
     g_header = &own;
     init_device();
     constexpr u32 kBytes = kSide * kSide * 4;
-    u32* shared[3] = {};  // as the program sees the arenas; number 0 is none
-    for (u32 kind : {u32(Readback), u32(Upload)}) {
-        int fd = make_arena({kind, 0, kBytes});
-        if (fd < 0) die("memory cannot be shared");
-        void* m = mmap(nullptr, kBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        if (m == MAP_FAILED) die("shared memory cannot be mapped", errno);
-        shared[g_arena_count] = static_cast<u32*>(m);
-    }
 
     VkImageCreateInfo ic{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ic.imageType = VK_IMAGE_TYPE_2D;
@@ -2745,91 +2957,138 @@ void run(const Command* c) {
     VK(vkCreateImageView(g_dev, &vc, nullptr, &view));
 
     VkCommandPoolCreateInfo pc{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pc.queueFamilyIndex = g_queue_family;
     VkCommandPool pool;
     VK(vkCreateCommandPool(g_dev, &pc, nullptr, &pool));
     VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
     VkCommandBuffer cb;
     VK(vkAllocateCommandBuffers(g_dev, &ca, &cb));
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    VK(vkBeginCommandBuffer(cb, &bi));
-    auto turn = [&](VkImageLayout from, VkImageLayout to, VkAccessFlags before, VkAccessFlags after, VkPipelineStageFlags a, VkPipelineStageFlags b) {
-        VkImageMemoryBarrier m{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, before, after, from, to, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, image, vc.subresourceRange};
-        vkCmdPipelineBarrier(cb, a, b, 0, 0, nullptr, 0, nullptr, 1, &m);
-    };
-    const VkImageLayout drawn = g_old ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    turn(VK_IMAGE_LAYOUT_UNDEFINED, drawn, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
-    VkRenderingAttachmentInfo at{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-    at.imageView = view;
-    at.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    at.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    at.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    for (int i = 0; i < 4; ++i) at.clearValue.color.float32[i] = float(kColor >> i * 8 & 255) / 255;
-    VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
-    ri.renderArea.extent = {kSide, kSide};
-    ri.layerCount = ri.colorAttachmentCount = 1;
-    ri.pColorAttachments = &at;
-    if (g_old) {
-        PassKey k{};
-        k.color[0] = ic.format;
-        k.samples = k.clears = 1;
-        VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, nullptr, 0, render_pass(k), 1, &view, kSide, kSide, 1};
-        VkFramebuffer f;
-        VK(vkCreateFramebuffer(g_dev, &fi, nullptr, &f));
-        VkRenderPassBeginInfo b{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr, fi.renderPass, f, ri.renderArea, 1, &at.clearValue};
-        vkCmdBeginRenderPass(cb, &b, VK_SUBPASS_CONTENTS_INLINE);
-        vkCmdEndRenderPass(cb);
-    } else {
-        vkCmdBeginRendering(cb, &ri);
-        vkCmdEndRendering(cb);
-    }
-    turn(drawn, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-    VkBufferImageCopy copy{};
-    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    copy.imageExtent = ic.extent;
-    vkCmdCopyImageToBuffer(cb, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_arenas[1].buffer, 1, &copy);
-    VkMemoryBarrier read{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
-    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &read, 0, nullptr, 0, nullptr);
-    VK(vkEndCommandBuffer(cb));
     VkFenceCreateInfo fc{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VkFence fence;
     VK(vkCreateFence(g_dev, &fc, nullptr, &fence));
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cb;
-    VK(vkQueueSubmit(g_queue, 1, &si, fence));
-    VK(vkWaitForFences(g_dev, 1, &fence, VK_TRUE, 5000000000ull));
-    auto seen = [&](auto&& what, const char* wrong) {
-        if (g_arenas[1].cached) {
-            VkMappedMemoryRange all{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, g_arenas[1].memory, 0, VK_WHOLE_SIZE};
-            VK(vkInvalidateMappedMemoryRanges(g_dev, 1, &all));
+    VkFramebuffer fb{};
+    VkRenderPass rp{};
+    if (g_old) {
+        PassKey k{};
+        k.color[0] = ic.format;
+        k.samples = k.clears = 1;
+        rp = render_pass(k);
+        VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, nullptr, 0, rp, 1, &view, kSide, kSide, 1};
+        VK(vkCreateFramebuffer(g_dev, &fi, nullptr, &fb));
+    }
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        u32* shared[3] = {};  // as the program sees the arenas; number 0 is none
+        int fds[3] = {-1, -1, -1};
+        for (u32 kind : {u32(Readback), u32(Upload)}) {
+            int fd = make_arena({kind, 0, kBytes});
+            if (fd < 0) die("memory cannot be shared");
+            void* m = mmap(nullptr, kBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (m == MAP_FAILED) die("shared memory cannot be mapped", errno);
+            fds[g_arena_count] = fd;
+            shared[g_arena_count] = static_cast<u32*>(m);
         }
-        const u32* here = reinterpret_cast<const u32*>(g_arenas[1].map);
-        for (u32 i = 0; i < kSide * kSide; ++i)
-            if (here[i] != what(i) || shared[1][i] != what(i)) die(wrong, int(i));
-    };
-    seen([](u32) { return kColor; }, "the picture is wrong");
-    // What a program writes has to reach the GPU, and what the GPU writes the program, also where the processor's
-    // cache has something older.
-    for (u32 round = 1; round < 4; ++round) {
-        auto value = [round](u32 i) { return i * 0x01000193u ^ round * 0x9E3779B9u; };
-        for (u32 i = 0; i < kSide * kSide; ++i) shared[2][i] = value(i);
-        __sync_synchronize();
+
         VK(vkResetCommandPool(g_dev, pool, 0));
+        VK(vkResetFences(g_dev, 1, &fence));
         VK(vkBeginCommandBuffer(cb, &bi));
-        VkBufferCopy all{0, 0, kBytes};
-        vkCmdCopyBuffer(cb, g_arenas[2].buffer, g_arenas[1].buffer, 1, &all);
+        auto turn = [&](VkImageLayout from, VkImageLayout to, VkAccessFlags before, VkAccessFlags after, VkPipelineStageFlags a, VkPipelineStageFlags b) {
+            VkImageMemoryBarrier m{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, before, after, from, to, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, image, vc.subresourceRange};
+            vkCmdPipelineBarrier(cb, a, b, 0, 0, nullptr, 0, nullptr, 1, &m);
+        };
+        const VkImageLayout drawn = g_old ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        turn(VK_IMAGE_LAYOUT_UNDEFINED, drawn, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+             VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+        VkRenderingAttachmentInfo at{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        at.imageView = view;
+        at.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        at.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        at.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        for (int i = 0; i < 4; ++i) at.clearValue.color.float32[i] = float(kColor >> i * 8 & 255) / 255;
+        VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        ri.renderArea.extent = {kSide, kSide};
+        ri.layerCount = ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &at;
+        if (g_old) {
+            VkRenderPassBeginInfo b{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr, rp, fb, ri.renderArea, 1, &at.clearValue};
+            vkCmdBeginRenderPass(cb, &b, VK_SUBPASS_CONTENTS_INLINE);
+            vkCmdEndRenderPass(cb);
+        } else {
+            vkCmdBeginRendering(cb, &ri);
+            vkCmdEndRendering(cb);
+        }
+        turn(drawn, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = ic.extent;
+        vkCmdCopyImageToBuffer(cb, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_arenas[1].buffer, 1, &copy);
+        VkMemoryBarrier read{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &read, 0, nullptr, 0, nullptr);
         VK(vkEndCommandBuffer(cb));
-        VK(vkResetFences(g_dev, 1, &fence));
         VK(vkQueueSubmit(g_queue, 1, &si, fence));
         VK(vkWaitForFences(g_dev, 1, &fence, VK_TRUE, 5000000000ull));
-        seen(value, "shared memory is not the same on both sides");
+
+        const char* fail_why = nullptr;
+        int fail_idx = 0;
+        auto seen = [&](auto&& what, const char* wrong) {
+            if (g_arenas[1].cached) {
+                VkMappedMemoryRange all{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, g_arenas[1].memory, 0, VK_WHOLE_SIZE};
+                VK(vkInvalidateMappedMemoryRanges(g_dev, 1, &all));
+            }
+            const u32* here = reinterpret_cast<const u32*>(g_arenas[1].map);
+            for (u32 i = 0; i < kSide * kSide; ++i)
+                if (here[i] != what(i) || shared[1][i] != what(i)) {
+                    fail_why = wrong;
+                    fail_idx = int(i);
+                    return false;
+                }
+            return true;
+        };
+        bool ok = seen([](u32) { return kColor; }, "the picture is wrong");
+        // What a program writes has to reach the GPU, and what the GPU writes the program, also where the processor's
+        // cache has something older.
+        for (u32 round = 1; ok && round < 4; ++round) {
+            auto value = [round](u32 i) { return i * 0x01000193u ^ round * 0x9E3779B9u; };
+            for (u32 i = 0; i < kSide * kSide; ++i) shared[2][i] = value(i);
+            __sync_synchronize();
+            VK(vkResetCommandPool(g_dev, pool, 0));
+            VK(vkBeginCommandBuffer(cb, &bi));
+            VkBufferCopy all{0, 0, kBytes};
+            vkCmdCopyBuffer(cb, g_arenas[2].buffer, g_arenas[1].buffer, 1, &all);
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &read, 0, nullptr, 0, nullptr);
+            VK(vkEndCommandBuffer(cb));
+            VK(vkResetFences(g_dev, 1, &fence));
+            VK(vkQueueSubmit(g_queue, 1, &si, fence));
+            VK(vkWaitForFences(g_dev, 1, &fence, VK_TRUE, 5000000000ull));
+            ok = seen(value, "shared memory is not the same on both sides");
+        }
+        if (ok) {
+            if (g_no_cached_readback) printf("uncached 1\n");
+            printf("ok\n");
+            fflush(stdout);
+            _exit(0);
+        }
+        const bool was_cached = (g_arenas[1].mem_flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
+        if (attempt == 0 && !g_no_cached_readback && was_cached) {
+            log("[gpu] cached readback failed coherency (%s at %d), retrying uncached", fail_why, fail_idx);
+            for (u32 i = 1; i <= 2; ++i) {
+                if (shared[i]) munmap(shared[i], kBytes);
+                if (fds[i] >= 0) close(fds[i]);
+                destroy_arena(g_arenas[i]);
+            }
+            g_arena_count = 0;
+            g_memory_way = kWays;
+            g_no_cached_readback = true;
+            continue;
+        }
+        die(fail_why, fail_idx);
     }
-    printf("ok\n");
-    fflush(stdout);
-    _exit(0);
+    die("probe failed");
 }
 
 }  // namespace
@@ -2837,6 +3096,7 @@ void run(const Command* c) {
 int main(int argc, char** argv) {
     prctl(PR_SET_NAME, "pntgpu");
     g_verbose = getenv("POCKETNT_GPU_LOG") != nullptr;
+    g_no_cached_readback = getenv("POCKETNT_GPU_UNCACHED") != nullptr;
     if (argc > 1 && !strcmp(argv[1], "--probe")) {
         g_probe = true;
         probe();

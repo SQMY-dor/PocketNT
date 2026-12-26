@@ -2,6 +2,7 @@ package com.pocketnt.app;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
@@ -10,6 +11,7 @@ import android.util.Log;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.util.ArrayList;
 import java.util.List;
@@ -62,13 +64,18 @@ final class Gpu {
         }, "pocketnt-gpu").start();
     }
 
-    /** What an answer is good for. */
+    /** What an answer is good for. Includes APK update timestamp so rebuilt APKs always re-probe. */
     private static String version(Context ctx) {
-        return Updates.version(ctx) + " " + Build.FINGERPRINT;
+        long updated = 0;
+        try {
+            updated = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0).lastUpdateTime;
+        } catch (PackageManager.NameNotFoundException ignored) {
+        }
+        return "v2 " + Updates.version(ctx) + " " + updated + " " + Build.FINGERPRINT;
     }
 
     static boolean fits() {
-        return text != null && text.endsWith("\nok");
+        return text != null && (text.equals("ok") || text.endsWith("\nok"));
     }
 
     /** Whether Windows has to do without it, because it does not fit or the user wants so. False until it is known. */
@@ -97,46 +104,97 @@ final class Gpu {
         return text == null ? "not asked" : off ? text + "\nturned off by the user" : text;
     }
 
-    /** Its name, or what there is instead. */
-    static String name() {
-        for (String line : text().split("\n")) if (line.startsWith("gpu ")) return line.substring(4);
-        return "?";
+    private static String field(String prefix) {
+        for (String line : text().split("\n"))
+            if (line.startsWith(prefix)) return line.substring(prefix.length()).trim();
+        return null;
     }
 
-    private static String probe(Context ctx) {
-        StringBuilder said = new StringBuilder();
-        Process p;
-        try {
-            p = new ProcessBuilder(new File(ctx.getApplicationInfo().nativeLibraryDir, "libpntgpu.so").getAbsolutePath(), "--probe")
-                    .redirectErrorStream(true).start();
-        } catch (IOException e) {
-            return "no " + e.getMessage();
-        }
-        Thread reader = new Thread(() -> {
-            try (BufferedReader in = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+    /** Its name, or what there is instead. */
+    static String name() {
+        String n = field("gpu ");
+        return n != null && !n.isEmpty() ? n : "?";
+    }
+
+    /** Hex PCI/Vulkan vendor ID, or null if unknown. */
+    static String vendor() {
+        String v = field("vendor ");
+        return v != null && !v.isEmpty() ? v : null;
+    }
+
+    /** Hex PCI/Vulkan device ID, or null if unknown. */
+    static String device() {
+        String d = field("device ");
+        return d != null && !d.isEmpty() ? d : null;
+    }
+
+    /** Whether probe succeeded only after falling back to uncached readback arenas. */
+    static boolean uncached() {
+        return "1".equals(field("uncached "));
+    }
+
+    private static Thread drain(InputStream stream, StringBuilder into, int limit, String name) {
+        Thread t = new Thread(() -> {
+            try (BufferedReader in = new BufferedReader(new InputStreamReader(stream))) {
                 for (String line; (line = in.readLine()) != null; )
-                    synchronized (said) {
-                        if (said.length() < 4000) said.append(line).append('\n');
+                    synchronized (into) {
+                        if (into.length() < limit) into.append(line).append('\n');
                     }
             } catch (IOException ignored) {
                 // it was ended
             }
-        }, "pocketnt-gpu-says");
-        reader.start();
+        }, name);
+        t.start();
+        return t;
+    }
+
+    private static String probe(Context ctx) {
+        StringBuilder out = new StringBuilder();
+        StringBuilder err = new StringBuilder();
+        Process p;
+        try {
+            p = new ProcessBuilder(new File(ctx.getApplicationInfo().nativeLibraryDir, "libpntgpu.so").getAbsolutePath(), "--probe")
+                    .start();
+        } catch (IOException e) {
+            return "no " + e.getMessage();
+        }
+        Thread outReader = drain(p.getInputStream(), out, 8000, "pocketnt-gpu-out");
+        Thread errReader = drain(p.getErrorStream(), err, 4000, "pocketnt-gpu-err");
         String end = null;
         try {
             if (!p.waitFor(SECONDS, TimeUnit.SECONDS)) {
                 end = "no answer after " + SECONDS + " seconds";
                 p.destroyForcibly();
             }
-            reader.join(1000);
+            outReader.join(1000);
+            errReader.join(1000);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
-        synchronized (said) {
-            if (end == null && p.exitValue() > 128) end = "no it crashed, signal " + (p.exitValue() - 128);
-            if (end != null) said.append(end);
-            return said.toString().trim();
+        String stdout, stderr;
+        synchronized (out) { stdout = out.toString().trim(); }
+        synchronized (err) { stderr = err.toString().trim(); }
+        int code = -1;
+        if (end == null) {
+            code = p.exitValue();
+            if (code > 128) end = "no it crashed, signal " + (code - 128);
+            else if (code != 0 && !stdout.contains("no:") && !stdout.startsWith("no ")) end = "no exit " + code;
         }
+        boolean hasOk = false;
+        StringBuilder outClean = new StringBuilder();
+        if (!stdout.isEmpty()) {
+            for (String line : stdout.split("\n")) {
+                if ("ok".equals(line.trim())) hasOk = true;
+                else outClean.append(line).append('\n');
+            }
+        }
+        String outText = outClean.toString();
+        StringBuilder all = new StringBuilder();
+        if (!stderr.isEmpty()) all.append(stderr).append('\n');
+        if (!outText.isEmpty()) all.append(outText);
+        if (end != null) all.append(end);
+        else if (code == 0 && hasOk) all.append("ok");
+        else if (!outText.contains("no:") && !outText.startsWith("no ")) all.append("no incomplete probe");
+        return all.toString().trim();
     }
 }

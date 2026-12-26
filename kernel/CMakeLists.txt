@@ -7,6 +7,11 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
+if(ANDROID)
+  # Android 15/16 requires 16 KB ELF LOAD segment and RELRO alignment on arm64-v8a.
+  add_link_options(-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384)
+endif()
+
 file(GLOB POCKETNT_SOURCES CONFIGURE_DEPENDS src/*.cpp src/*.S src/nt/*.cpp src/win32k/*.cpp)
 add_executable(pocketnt ${POCKETNT_SOURCES})
 

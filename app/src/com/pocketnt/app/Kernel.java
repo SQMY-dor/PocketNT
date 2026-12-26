@@ -186,7 +186,17 @@ final class Kernel {
         pb.environment().put("POCKETNT_SCREEN_SIZE", width + "x" + height);
         pb.environment().put("POCKETNT_DPI", String.valueOf(dpi));
         pb.environment().put("POCKETNT_LOG_LIMIT", "2000000");
-        if (Gpu.unfit()) pb.environment().put("POCKETNT_GPU", "0");
+        if (Gpu.unfit()) {
+            pb.environment().put("POCKETNT_GPU", "0");
+        } else if (Gpu.fits()) {
+            String gpuName = Gpu.name();
+            if (!"?".equals(gpuName)) pb.environment().put("POCKETNT_GPU_NAME", gpuName);
+            String gpuVendor = Gpu.vendor();
+            if (gpuVendor != null) pb.environment().put("POCKETNT_GPU_VENDOR", gpuVendor);
+            String gpuDevice = Gpu.device();
+            if (gpuDevice != null) pb.environment().put("POCKETNT_GPU_DEVICE", gpuDevice);
+            if (Gpu.uncached()) pb.environment().put("POCKETNT_GPU_UNCACHED", "1");
+        }
         exit = null;
         seen = 0;
         began = SystemClock.elapsedRealtime();

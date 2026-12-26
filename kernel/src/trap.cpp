@@ -245,6 +245,8 @@ static bool emulate_sysreg(ucontext_t* uc) {
         case 0x5CE8:  // PMCCNTR_EL0 (S3_3_C9_C13_0): the cycle counter; the virtual count stands in
         case 0x5F01:  // CNTPCT_EL0 (S3_3_C14_C0_1): some kernels restrict physical counter access
         case 0x5F02:  // CNTVCT_EL0 (S3_3_C14_C0_2)
+        case 0x5F05:  // CNTPCTSS_EL0 (S3_3_C14_C0_5, FEAT_ECV)
+        case 0x5F06:  // CNTVCTSS_EL0 (S3_3_C14_C0_6, FEAT_ECV)
             asm volatile("mrs %0, cntvct_el0" : "=r"(value));
             break;
         case 0x5F00:  // CNTFRQ_EL0 (S3_3_C14_C0_0)

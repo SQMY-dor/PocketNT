@@ -1,9 +1,6 @@
 // System information, time, locale, the object directory and miscellaneous services.
 #include <fcntl.h>
 #include <sys/stat.h>
-#ifdef __ANDROID__
-#include <sys/system_properties.h>
-#endif
 #include <unistd.h>
 
 #include <algorithm>
@@ -49,7 +46,7 @@ static SystemBasicInformation basic_info() {
     b.AllocationGranularity = 0x10000;
     b.MinimumUserModeAddress = 0x10000;
     b.MaximumUserModeAddress = AddressSpace::get().highest_user_address();
-    b.ActiveProcessorsAffinityMask = (1ull << g_config.cpus) - 1;
+    b.ActiveProcessorsAffinityMask = g_config.cpus >= 64 ? ~0ull : (1ull << g_config.cpus) - 1;
     b.NumberOfProcessors = static_cast<u8>(g_config.cpus);
     return b;
 }
@@ -183,10 +180,16 @@ static NTSTATUS system_info(u32 cls, u64 buf, u32 len, u32* ret) {
             return put_fixed(buf, len, ret, basic_info());
         case 0x01:    // SystemProcessorInformation
         case 0x3F: {  // SystemEmulationProcessorInformation
+            const auto& ids = cpu_identities();
+            u16 level = 0x0D, rev = 0x0001;
+            if (!ids.empty() && ids[0].has_midr) {
+                level = static_cast<u16>(ids[0].part);
+                rev = static_cast<u16>((ids[0].variant << 8) | ids[0].revision);
+            }
             struct {
                 u16 Architecture, Level, Revision, MaximumProcessors;
                 u32 FeatureBits;
-            } p{12, 0x0D, 0x0001, static_cast<u16>(g_config.cpus), 0};
+            } p{12, level, rev, static_cast<u16>(g_config.cpus), 0};
             return put_fixed(buf, len, ret, p);
         }
         case 0x02: {  // SystemPerformanceInformation: zeros with plausible memory counts
@@ -240,18 +243,7 @@ static NTSTATUS system_info(u32 cls, u64 buf, u32 len, u32* ret) {
             return put_fixed(buf, len, ret, v);
         }
         case 0x69: {  // SystemProcessorBrandString
-            static const std::string brand = [] {
-#ifdef __ANDROID__
-                char mfg[PROP_VALUE_MAX] = {}, model[PROP_VALUE_MAX] = {};
-                __system_property_get("ro.soc.manufacturer", mfg);
-                __system_property_get("ro.soc.model", model);
-                if (model[0]) {
-                    std::string s = mfg[0] ? std::string(mfg) + " " + model : std::string(model);
-                    return s + " ARM64 (PocketNT)";
-                }
-#endif
-                return std::string("ARM64 Processor (PocketNT)");
-            }();
+            const std::string& brand = cpu_brand();
             const u32 need = static_cast<u32>(brand.size() + 1);
             if (ret) *ret = need;
             if (len < need) return st::INFO_LENGTH_MISMATCH;
@@ -294,7 +286,7 @@ static NTSTATUS system_info(u32 cls, u64 buf, u32 len, u32* ret) {
             std::memset(gp<void>(buf), 0, n);
             *gp<u32>(buf) = 0;  // HighestNodeNumber: one node
             if (cls == 0x37) {
-                *gp<u64>(buf + 8) = (1ull << g_config.cpus) - 1;  // GROUP_AFFINITY {Mask, Group 0}
+                *gp<u64>(buf + 8) = g_config.cpus >= 64 ? ~0ull : (1ull << g_config.cpus) - 1;  // GROUP_AFFINITY {Mask, Group 0}
             } else {
                 *gp<u64>(buf + 8) = available_memory();
             }
@@ -325,16 +317,55 @@ static NTSTATUS system_info(u32 cls, u64 buf, u32 len, u32* ret) {
             std::memset(gp<void>(buf), 0, 0x20);
             if (ret) *ret = 0x20;
             return st::SUCCESS;
-        case 0x49: {  // SystemLogicalProcessorInformation {mask, relation, ...}: a core per CPU, one package, one NUMA node
-            const u32 n = g_config.cpus, need = (n + 2) * 0x20;
+        case 0x49: {  // SystemLogicalProcessorInformation {mask, relation, ...}: cores, caches, one package, one NUMA node
+            struct LogicalProcessorInfo {
+                u64 ProcessorMask;
+                u32 Relationship;
+                u32 pad;
+                union {
+                    struct { u8 Flags; } ProcessorCore;
+                    struct { u32 NodeNumber; } NumaNode;
+                    struct {
+                        u8 Level;
+                        u8 Associativity;
+                        u16 LineSize;
+                        u32 Size;
+                        u32 Type;
+                    } Cache;
+                    u64 Reserved[2];
+                };
+            };
+            static_assert(sizeof(LogicalProcessorInfo) == 0x20);
+            static_assert(offsetof(LogicalProcessorInfo, Cache) == 0x10);
+            const auto& caches = cpu_caches();
+            const u32 n = g_config.cpus, count = n + 2 + static_cast<u32>(caches.size());
+            const u32 need = count * static_cast<u32>(sizeof(LogicalProcessorInfo));
             const u64 all = n >= 64 ? ~0ull : (1ull << n) - 1;
             if (ret) *ret = need;
             if (len < need) return st::INFO_LENGTH_MISMATCH;
-            std::memset(gp<void>(buf), 0, need);
-            for (u32 i = 0; i < n + 2; ++i) {
-                *gp<u64>(buf + i * 0x20) = i < n ? 1ull << i : all;
-                *gp<u32>(buf + i * 0x20 + 8) = i < n ? 0 : i == n ? 3 : 1;
+            auto* out = gp<LogicalProcessorInfo>(buf);
+            std::memset(out, 0, need);
+            u32 idx = 0;
+            for (u32 i = 0; i < n; ++i) {
+                out[idx].ProcessorMask = 1ull << i;
+                out[idx].Relationship = 0;  // RelationProcessorCore
+                ++idx;
             }
+            for (const CpuCache& cc : caches) {
+                out[idx].ProcessorMask = cc.mask;
+                out[idx].Relationship = 2;  // RelationCache
+                out[idx].Cache.Level = cc.level;
+                out[idx].Cache.Associativity = cc.associativity;
+                out[idx].Cache.LineSize = cc.line_size;
+                out[idx].Cache.Size = cc.size;
+                out[idx].Cache.Type = cc.type;
+                ++idx;
+            }
+            out[idx].ProcessorMask = all;
+            out[idx].Relationship = 3;  // RelationProcessorPackage
+            ++idx;
+            out[idx].ProcessorMask = all;
+            out[idx].Relationship = 1;  // RelationNumaNode
             return st::SUCCESS;
         }
         case 0x32:   // SystemRangeStartInformation
@@ -367,21 +398,42 @@ NTSYS(NtQuerySystemInformationEx) {
         return st::SUCCESS;
     }
     if (cls == 0x6B) {  // SystemLogicalProcessorAndGroupInformation
-        // SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX entries: a core per CPU, one package, one NUMA
-        // node and one group. Relations: 0 core, 1 NUMA node, 3 package, 4 group, 6 NUMA node (Ex),
-        // 0xFFFF all of them. Others (caches, dies, modules) have no entries.
+        // SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX entries: a core per CPU, caches, one package,
+        // one NUMA node and one group. Relations: 0 core, 1 NUMA node, 2 cache, 3 package, 4 group,
+        // 6 NUMA node (Ex), 0xFFFF all of them.
+        struct CacheRelationshipEx {
+            u32 Relationship;
+            u32 Size;
+            u8 Level;
+            u8 Associativity;
+            u16 LineSize;
+            u32 CacheSize;
+            u32 Type;
+            u8 Reserved[18];
+            u16 GroupCount;
+            u64 Mask;
+            u16 Group;
+            u16 GroupReserved[3];
+        };
+        static_assert(sizeof(CacheRelationshipEx) == 0x38);
+        static_assert(offsetof(CacheRelationshipEx, GroupCount) == 0x26);
+        static_assert(offsetof(CacheRelationshipEx, Mask) == 0x28);
+
         u32 rel = *gp<u32>(c.arg(1));
         PN_TRACE("    logical processor relation %u, buffer %u", rel, len);
         u32 n = g_config.cpus;
         u64 all_cpus = n >= 64 ? ~0ull : (1ull << n) - 1;
-        constexpr u32 kCore = 0x30, kNode = 0x30, kGroup = 0x50;
+        constexpr u32 kCore = 0x30, kNode = 0x30, kCache = sizeof(CacheRelationshipEx), kGroup = 0x50;
         bool all = rel == 0xFFFF;
         bool cores = all || rel == 0, package = all || rel == 3, node = all || rel == 1 || rel == 6,
-             group = all || rel == 4;
-        u32 need = (cores ? kCore * n : 0) + (package ? kCore : 0) + (node ? kNode : 0) + (group ? kGroup : 0);
+             cache = all || rel == 2, group = all || rel == 4;
+        const std::vector<CpuCache> empty_caches;
+        const auto& caches = cache ? cpu_caches() : empty_caches;
+        u32 need = (cores ? kCore * n : 0) + (package ? kCore : 0) + (node ? kNode : 0) +
+                   (cache ? kCache * static_cast<u32>(caches.size()) : 0) + (group ? kGroup : 0);
         if (ret) *ret = need;
         if (len < need) return st::INFO_LENGTH_MISMATCH;
-        std::memset(gp<void>(buf), 0, need);
+        if (need) std::memset(gp<void>(buf), 0, need);
         u64 at = buf;
         // PROCESSOR_RELATIONSHIP {Flags, EfficiencyClass, Reserved[20], GroupCount, GroupMask[]}
         auto processor = [&](u32 relation, u64 mask, u8 eff = 0) {
@@ -394,19 +446,35 @@ NTSYS(NtQuerySystemInformationEx) {
         };
         if (cores) {
             // Distinguish big/prime clusters (e.g. SM8750 2+6 Oryon) by distinct max_mhz ascending.
-            auto ct = cpu_times();
+            const auto& ids = cpu_identities();
             std::vector<u32> tiers;
-            for (const auto& t : ct)
-                if (t.max_mhz) tiers.push_back(t.max_mhz);
+            for (const auto& id : ids)
+                if (id.max_mhz) tiers.push_back(id.max_mhz);
             std::sort(tiers.begin(), tiers.end());
             tiers.erase(std::unique(tiers.begin(), tiers.end()), tiers.end());
             for (u32 i = 0; i < n; ++i) {
                 u8 eff = 0;
-                if (i < ct.size() && tiers.size() > 1) {
-                    auto it = std::lower_bound(tiers.begin(), tiers.end(), ct[i].max_mhz);
+                if (i < ids.size() && tiers.size() > 1) {
+                    auto it = std::lower_bound(tiers.begin(), tiers.end(), ids[i].max_mhz);
                     eff = static_cast<u8>(std::min<size_t>(it - tiers.begin(), 255));
                 }
                 processor(0, 1ull << i, eff);
+            }
+        }
+        if (cache) {
+            for (const CpuCache& cc : caches) {
+                CacheRelationshipEx e{};
+                e.Relationship = 2;  // RelationCache
+                e.Size = kCache;
+                e.Level = cc.level;
+                e.Associativity = cc.associativity;
+                e.LineSize = cc.line_size;
+                e.CacheSize = cc.size;
+                e.Type = cc.type;
+                e.GroupCount = 1;
+                e.Mask = cc.mask;
+                std::memcpy(gp<void>(at), &e, sizeof e);
+                at += kCache;
             }
         }
         if (package) processor(3, all_cpus);
@@ -838,12 +906,28 @@ NTSYS(NtQueryLicenseValue) {
 }
 NTSYS(NtQueryDebugFilterState) { return 0; }  // FALSE
 NTSYS(NtManageHotPatch) { return st::NOT_SUPPORTED; }
-// NtPowerInformation(Level, In, InLength, Out, OutLength): Android looks after power. A request to
+// NtPowerInformation(Level, In, InLength, Out, OutLength): Android looks after power. ProcessorInformation
+// returns per-CPU nominal/current clock speeds (Task Manager reads Base speed from MaxMhz); a request to
 // keep the machine or a process awake gets a handle that does nothing, other questions get zeros
 // (no battery, no sleep states), and orders are obeyed by doing nothing.
 NTSYS(NtPowerInformation) {
     u32 level = c.arg32(0), len = c.arg(3) ? c.arg32(4) : 0;
     PN_TRACE("    power level 0x%x, %u bytes in, %u out", level, c.arg32(2), len);
+    if (level == 0x0B) {  // ProcessorInformation -> PROCESSOR_POWER_INFORMATION[]
+        if (c.arg(1) && c.arg32(2) >= 2 && *gp<u16>(c.arg(1)) != 0) return st::INVALID_PARAMETER;
+        struct ProcessorPowerInfo {
+            u32 Number, MaxMhz, CurrentMhz, MhzLimit, MaxIdleState, CurrentIdleState;
+        };
+        static_assert(sizeof(ProcessorPowerInfo) == 24);
+        auto cpus = cpu_times();
+        const u32 need = static_cast<u32>(cpus.size() * sizeof(ProcessorPowerInfo));
+        if (!c.arg(3) || len < need) return st::BUFFER_TOO_SMALL;
+        auto* out = gp<ProcessorPowerInfo>(c.arg(3));
+        for (u32 i = 0; i < cpus.size(); ++i) {
+            out[i] = {i, cpus[i].max_mhz, cpus[i].mhz, cpus[i].max_mhz, 1, 0};
+        }
+        return st::SUCCESS;
+    }
     if (len) std::memset(gp<void>(c.arg(3)), 0, len);
     if ((level == 0x3A || level == 0x2B) && len >= 8)
         *gp<u64>(c.arg(3)) = handles().insert(std::make_shared<Event>(true, false), 0x1F0003);

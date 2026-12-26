@@ -95,7 +95,10 @@ std::vector<Interface> interfaces() {
     int s = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     for (ifaddrs* i = list; i; i = i->ifa_next) {
         if (!i->ifa_addr || (i->ifa_addr->sa_family != AF_INET && i->ifa_addr->sa_family != AF_INET6)) continue;
-        if (!(i->ifa_flags & IFF_UP) || std::strncmp(i->ifa_name, "dummy", 5) == 0) continue;
+        if (!(i->ifa_flags & IFF_UP) || std::strncmp(i->ifa_name, "dummy", 5) == 0 ||
+            std::strncmp(i->ifa_name, "ifb", 3) == 0 || std::strncmp(i->ifa_name, "rmnet_ipa", 9) == 0 ||
+            std::strncmp(i->ifa_name, "r_rmnet", 7) == 0)
+            continue;
         auto it = std::find_if(all.begin(), all.end(), [&](auto& x) { return x.name == i->ifa_name; });
         if (it == all.end()) {
             Interface n;

@@ -10,10 +10,12 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <set>
 
 #include "boot.hpp"
+#include "hostinfo.hpp"
 #include "log.hpp"
 #include "win32k/session.hpp"
 
@@ -463,6 +465,27 @@ void set_dword(RegNode& n, const std::u16string& name, u32 v) {
     reg_set_value(n, name, reg::REG_DWORD, reinterpret_cast<const u8*>(&v), 4);
 }
 
+void set_qword(RegNode& n, const std::u16string& name, u64 v) {
+    reg_set_value(n, name, reg::REG_QWORD, reinterpret_cast<const u8*>(&v), 8);
+}
+
+std::u16string vendor_for_implementer(u32 impl) {
+    switch (impl) {
+        case 0x41: return u"ARM Limited";
+        case 0x42: return u"Broadcom";
+        case 0x43: return u"Cavium";
+        case 0x46: return u"Fujitsu";
+        case 0x48: return u"HiSilicon";
+        case 0x4E: return u"NVIDIA";
+        case 0x51: return u"Qualcomm Technologies Inc";
+        case 0x53: return u"Samsung Electronics";
+        case 0x61: return u"Apple";
+        case 0x6D: return u"Microsoft";
+        case 0xC0: return u"Ampere Computing";
+        default: return u"ARM Limited";
+    }
+}
+
 RegNode& ensure(RegNode& parent, const std::u16string& name, bool is_volatile) {
     if (RegNode* k = reg_child(parent, name)) return *k;
     auto n = make_node(name, is_volatile);
@@ -477,15 +500,26 @@ void build_hardware(RegNode& machine) {
     RegNode& sys = ensure(desc, u"System", true);
     set_sz(sys, u"Identifier", u"ARM64 Family 8 Model 0 Revision 0");
     RegNode& bios = ensure(sys, u"BIOS", true);
-    set_sz(bios, u"SystemManufacturer", u"PocketNT");
-    set_sz(bios, u"SystemProductName", u"Android device");
+    set_sz(bios, u"SystemManufacturer", widen(device_manufacturer()));
+    set_sz(bios, u"SystemProductName", widen(device_model()));
     RegNode& cp = ensure(sys, u"CentralProcessor", true);
+    const std::u16string brand = widen(cpu_brand());
+    const auto& ids = cpu_identities();
     for (u32 i = 0; i < g_config.cpus; ++i) {
         RegNode& c = ensure(cp, widen(std::to_string(i)), true);
-        set_sz(c, u"ProcessorNameString", u"ARMv8 (64-bit) Processor");
-        set_sz(c, u"Identifier", u"ARMv8 (64-bit) Family 8 Model D4B Revision 0");
-        set_sz(c, u"VendorIdentifier", u"ARM Limited");
-        set_dword(c, u"~MHz", 2000);
+        const CpuIdentity id = i < ids.size() ? ids[i] : CpuIdentity{};
+        set_sz(c, u"ProcessorNameString", brand);
+        char ident[80];
+        if (id.has_midr) {
+            std::snprintf(ident, sizeof ident, "ARMv8 (64-bit) Family %u Model %X Revision %X",
+                          id.architecture, id.part, (id.variant << 8) | id.revision);
+        } else {
+            std::snprintf(ident, sizeof ident, "ARMv8 (64-bit) Family 8 Model 0 Revision 0");
+        }
+        set_sz(c, u"Identifier", widen(ident));
+        set_sz(c, u"VendorIdentifier", vendor_for_implementer(id.implementer));
+        set_dword(c, u"~MHz", id.max_mhz ? id.max_mhz : 2000);
+        if (id.has_midr) set_qword(c, u"CP 4000", id.midr());
     }
     ensure(sys, u"FloatingPointProcessor", true);
     ensure(hw, u"DEVICEMAP", true);

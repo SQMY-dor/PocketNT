@@ -4,13 +4,17 @@
 // bookkeeping of memory and synchronization. The phone's GPU is a second one (gpu.cpp).
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "../boot.hpp"
@@ -42,12 +46,69 @@ constexpr u32 kLuidLow = 0x9A5E, kGpuLuidLow = 0x9A5F, kLuidHigh = 0;
 // D3DKMT_ADAPTERINFO {hAdapter, LUID, NumOfSources, bPrecisePresentRegionsPreferred}
 constexpr u32 kAdapterInfo[2][5] = {{kGpu, kGpuLuidLow, kLuidHigh, 1, 0}, {kAdapter, kLuidLow, kLuidHigh, 0, 0}};
 
+std::u16string_view adapter_name(bool gpu) {
+    if (!gpu) return u"Microsoft Basic Render Driver";
+    static const std::u16string name = [] {
+        const char* env = std::getenv("POCKETNT_GPU_NAME");
+        if (!env || !*env) return std::u16string(u"PocketNT Graphics (Vulkan)");
+        std::u16string out;
+        for (const unsigned char* s = reinterpret_cast<const unsigned char*>(env); *s && out.size() < 120; ++s)
+            out.push_back(*s < 0x80 ? static_cast<char16_t>(*s) : u'?');
+        return out.empty() ? std::u16string(u"PocketNT Graphics (Vulkan)") : out;
+    }();
+    return name;
+}
+
+void adapter_ids(bool gpu, u32& vendor, u32& device) {
+    if (!gpu) {
+        vendor = 0x1414;
+        device = 0x8C;
+        return;
+    }
+    static const std::pair<u32, u32> ids = [] {
+        auto parse_hex = [](const char* name, u32 fallback) -> u32 {
+            const char* env = std::getenv(name);
+            if (!env || !*env) return fallback;
+            char* end = nullptr;
+            unsigned long v = std::strtoul(env, &end, 16);
+            return (end && end != env && v <= 0xFFFFFFFFul && v != 0) ? static_cast<u32>(v) : fallback;
+        };
+        return std::pair<u32, u32>{parse_hex("POCKETNT_GPU_VENDOR", 0x1010), parse_hex("POCKETNT_GPU_DEVICE", 0x4E54)};
+    }();
+    vendor = ids.first;
+    device = ids.second;
+}
+
+u64 shared_memory_budget() {
+    static const u64 budget = [] {
+        long pages = sysconf(_SC_PHYS_PAGES);
+        long page_size = sysconf(_SC_PAGESIZE);
+        if (pages <= 0 || page_size <= 0) return u64(2ull << 30);
+        return static_cast<u64>(pages) * static_cast<u64>(page_size) / 2;
+    }();
+    return budget;
+}
+
 bool have_gpu() {
     static const bool yes = [] {
         const char* v = std::getenv("POCKETNT_GPU");  // 0: do without it
-        if ((v && *v == '0') || !gpu_available()) return false;
+        if (v && *v == '0') {
+            PN_INFO("[dxgk] GPU disabled via POCKETNT_GPU=0 (using WARP)");
+            return false;
+        }
+        if (!gpu_available()) {
+            PN_INFO("[dxgk] GPU disabled: pntgpu/libpntgpu.so not found or not executable");
+            return false;
+        }
         ResolvedPath rp;
-        return nt_success(resolve_nt_path(u"\\??\\C:\\Windows\\System32\\pntd3d.dll", rp)) && rp.exists;  // and the driver
+        if (!nt_success(resolve_nt_path(u"\\??\\C:\\Windows\\System32\\pntd3d.dll", rp)) || !rp.exists) {
+            PN_INFO("[dxgk] GPU disabled: C:\\Windows\\System32\\pntd3d.dll is missing");
+            return false;
+        }
+        u32 vendor = 0, device = 0;
+        adapter_ids(true, vendor, device);
+        PN_INFO("[dxgk] GPU enabled: %s (%04x:%04x)", narrow(std::u16string(adapter_name(true))).c_str(), vendor, device);
+        return true;
     }();
     return yes;
 }
@@ -55,13 +116,11 @@ bool have_gpu() {
 u32 display_luid() { return have_gpu() ? kGpuLuidLow : kLuidLow; }
 bool is_adapter(u32 h) { return h == kAdapter || (h == kGpu && have_gpu()); }
 bool is_luid(const u32* luid) { return luid[1] == kLuidHigh && (luid[0] == kLuidLow || (luid[0] == kGpuLuidLow && have_gpu())); }
-const char16_t* adapter_name(bool gpu) { return gpu ? u"PocketNT Graphics (Vulkan)" : u"Microsoft Basic Render Driver"; }
-// {vendor, device}
-constexpr u32 kIds[2][2] = {{0x1414, 0x8C}, {0x1010, 0x4E54}};
 
-void put(u64 at, std::u16string_view v) {
-    std::memcpy(gp<void>(at), v.data(), v.size() * 2);
-    *gp<u16>(at + v.size() * 2) = 0;
+void put(u64 at, std::u16string_view v, size_t max_chars = 259) {
+    size_t n = std::min(v.size(), max_chars);
+    std::memcpy(gp<void>(at), v.data(), n * 2);
+    *gp<u16>(at + n * 2) = 0;
 }
 
 NTSTATUS list_adapters(u64 count_at, u64 list) {
@@ -169,12 +228,12 @@ NTSYS(NtGdiDdDDIQueryAdapterInfo) {
     case 1:  // UMDRIVERNAME {version, name[260]}
         if (size < 0x20C) return st::BUFFER_TOO_SMALL;
         if (gpu && *gp<u32>(data) > 2) return 0xC000000F;  // for Direct3D 10 and 11 only. STATUS_NO_SUCH_FILE
-        put(data + 4, gpu ? u"C:\\Windows\\System32\\pntd3d.dll" : u"C:\\Windows\\System32\\d3d10warp.dll");
+        put(data + 4, gpu ? u"C:\\Windows\\System32\\pntd3d.dll" : u"C:\\Windows\\System32\\d3d10warp.dll", 259);
         return st::SUCCESS;
     case 3:  // GETSEGMENTSIZE {dedicated video, dedicated system, shared}
         if (size < 0x18) return st::BUFFER_TOO_SMALL;
         gp<u64>(data)[0] = gp<u64>(data)[1] = 0;
-        gp<u64>(data)[2] = u64(sysconf(_SC_PHYS_PAGES)) * 4096 / 2;
+        gp<u64>(data)[2] = shared_memory_budget();
         return st::SUCCESS;
     case 5:  // FLIPQUEUEINFO {frames in the hardware, in software, flags}
         if (size < 12) return st::BUFFER_TOO_SMALL;
@@ -185,7 +244,7 @@ NTSYS(NtGdiDdDDIQueryAdapterInfo) {
     case 8: case 54:  // ADAPTERREGISTRYINFO {adapter, bios, dac, chip: [260]}
         if (size < 0x820) return st::BUFFER_TOO_SMALL;
         std::memset(gp<void>(data), 0, 0x820);
-        put(data, adapter_name(gpu));
+        put(data, adapter_name(gpu), 259);
         return st::SUCCESS;
     case 11: case 55: return number(0);     // CHECKDRIVERUPDATESTATUS: no driver is being replaced
     case 13: case 56: return number(gpu ? 1105 : 2000);  // DRIVERVERSION: WDDM 1.1 goes with Direct3D 11.0's driver interface, 2.0 with WARP's
@@ -199,6 +258,21 @@ NTSYS(NtGdiDdDDIQueryAdapterInfo) {
         if (size < 8) return st::BUFFER_TOO_SMALL;
         *gp<u64>(data) = 10ull << 48 | u64(g_config.build) << 16 | 1;
         return st::SUCCESS;
+    case 26:  // ADAPTERADDRESS {bus, device, function}
+        if (size < 12) return st::BUFFER_TOO_SMALL;
+        gp<u32>(data)[0] = 0;
+        gp<u32>(data)[1] = gpu ? 1 : 0;
+        gp<u32>(data)[2] = 0;
+        return st::SUCCESS;
+    case 29: {  // NODEMETADATA {NodeOrdinalAndAdapterIndex (in), EngineType, FriendlyName[32], Flags, GpuMmuSupported, IoMmuSupported}
+        if (size < 0x4C) return st::BUFFER_TOO_SMALL;
+        u32 idx = *gp<u32>(data);
+        if ((idx & 0xFFFF) != 0 || (idx >> 16) != 0) return st::INVALID_PARAMETER;
+        std::memset(gp<void>(data + 4), 0, size - 4);
+        *gp<u32>(data + 4) = 1;  // DXGK_ENGINE_TYPE_3D
+        put(data + 8, u"3D", 31);
+        return st::SUCCESS;
+    }
     case 48:  // QUERYREGISTRY {.., status@0x21c}: 2 = no such value
         if (size < 0x228) return st::BUFFER_TOO_SMALL;
         *gp<u32>(data + 0x218) = 0;
@@ -206,14 +280,23 @@ NTSYS(NtGdiDdDDIQueryAdapterInfo) {
         return st::SUCCESS;
     case 60:  // ADAPTER_UNIQUE_GUID, as text
         if (size < 0x50) return st::BUFFER_TOO_SMALL;
-        put(data, gpu ? u"{504E5400-0001-4000-8000-000000000002}" : u"{504E5400-0001-4000-8000-000000000001}");
+        put(data, gpu ? u"{504E5400-0001-4000-8000-000000000002}" : u"{504E5400-0001-4000-8000-000000000001}", 39);
         return st::SUCCESS;
     case 61: case 62:  // NODEPERFDATA, ADAPTERPERFDATA: no clocks or temperatures to tell
         std::memset(gp<void>(data), 0, size);
         return st::SUCCESS;
+    case 63:  // ADAPTERPERFDATA_CAPS {PhysicalAdapterIndex (in), ...}
+        if (size < 4) return st::BUFFER_TOO_SMALL;
+        std::memset(gp<void>(data + 4), 0, size - 4);
+        return st::SUCCESS;
+    case 64:  // GPUVERSION {PhysicalAdapterIndex (in), BiosVersion[32], GpuArchitecture[32]}
+        if (size < 0x84) return st::BUFFER_TOO_SMALL;
+        std::memset(gp<void>(data + 4), 0, size - 4);
+        put(data + 0x44, adapter_name(gpu), 31);
+        return st::SUCCESS;
     case 65: case 66:  // DRIVER_DESCRIPTION
         if (size < 0x2000) return st::BUFFER_TOO_SMALL;
-        put(data, adapter_name(gpu));
+        put(data, adapter_name(gpu), 259);
         return st::SUCCESS;
     // What later driver models can do besides, overlays and flips: none of it.
     case 19: case 20: case 22: case 23: case 25: case 27: case 28: case 38: case 39: case 40: case 43: case 44: case 45: case 46:
@@ -222,12 +305,15 @@ NTSYS(NtGdiDdDDIQueryAdapterInfo) {
         return st::SUCCESS;
     case 24: return number(4);              // how the GPU addresses memory: each process has its own addresses
     case 30: return number(1);              // PHYSICALADAPTERCOUNT
-    case 31:                                // PHYSICALADAPTERDEVICEIDS {index, vendor, device, ...}
+    case 31: {                              // PHYSICALADAPTERDEVICEIDS {index, vendor, device, ...}
         if (size < 0x1C) return st::BUFFER_TOO_SMALL;
         std::memset(gp<void>(data + 4), 0, 0x18);
-        gp<u32>(data)[1] = kIds[gpu][0];
-        gp<u32>(data)[2] = kIds[gpu][1];
+        u32 vendor = 0, device = 0;
+        adapter_ids(gpu, vendor, device);
+        gp<u32>(data)[1] = vendor;
+        gp<u32>(data)[2] = device;
         return st::SUCCESS;
+    }
     }
     PN_INFO("[dxgk] adapter info %u (%u bytes) is not known", type, size);
     return st::INVALID_PARAMETER;
@@ -261,28 +347,31 @@ NTSYS(NtUserDisplayConfigGetDeviceInfo) {
     switch (type) {
     case 1:  // GET_SOURCE_NAME
         if (size < 0x54) return st::INVALID_PARAMETER;
-        put(p + 0x14, u"\\\\.\\DISPLAY1");
+        put(p + 0x14, u"\\\\.\\DISPLAY1", 31);
         return st::SUCCESS;
     case 2:  // GET_TARGET_NAME {flags, technology, ids, connector, name[64], path[128]}
         if (size < 0x1A4) return st::INVALID_PARAMETER;
         std::memset(gp<void>(p + 0x14), 0, 0x1A4 - 0x14);
         *gp<u32>(p + 0x18) = 0x80000000;
-        put(p + 0x24, u"PocketNT Display");
+        put(p + 0x24, u"PocketNT Display", 63);
         return st::SUCCESS;
     case 4:  // GET_ADAPTER_NAME
         if (size < 0x114) return st::INVALID_PARAMETER;
-        put(p + 0x14, gpu ? u"\\\\?\\ROOT#PocketNT#0000" : u"\\\\?\\ROOT#BasicRender#0000");
+        put(p + 0x14, gpu ? u"\\\\?\\ROOT#PocketNT#0000" : u"\\\\?\\ROOT#BasicRender#0000", 127);
         return st::SUCCESS;
-    case -21:  // to DXGI: the adapter, first as the one that shows, then as the one that draws
+    case -21: {  // to DXGI: the adapter, first as the one that shows, then as the one that draws
         if (size < 0x808) return st::INVALID_PARAMETER;
         std::memset(gp<void>(p + 0x14), 0, size - 0x14);
+        u32 vendor = 0, device = 0;
+        adapter_ids(gpu, vendor, device);
         for (u64 at : {p + 0x14, p + 0x340}) {  // {bus, vendor, device, subsystem x 2, revision, driver model, name}
-            gp<u32>(at)[1] = kIds[gpu][0];
-            gp<u32>(at)[2] = kIds[gpu][1];
+            gp<u32>(at)[1] = vendor;
+            gp<u32>(at)[2] = device;
             gp<u32>(at)[6] = gpu ? 1105 : 2000;
-            put(at + 0x1C, adapter_name(gpu));
+            put(at + 0x1C, adapter_name(gpu), 127);
         }
         return st::SUCCESS;
+    }
     }
     PN_INFO("[dxgk] display info %d (%u bytes) is not known", type, size);
     return st::INVALID_PARAMETER;
@@ -400,7 +489,7 @@ NTSYS(NtGdiDdDDIUnlock2) { return st::SUCCESS; }
 NTSYS(NtGdiDdDDIQueryVideoMemoryInfo) {
     u64 p = c.arg(0);
     if (!p || !is_adapter(*gp<u32>(p + 8))) return st::INVALID_PARAMETER;
-    u64 total = u64(sysconf(_SC_PHYS_PAGES)) * 4096 / 2, used = 0;
+    u64 total = shared_memory_budget(), used = 0;
     {
         std::lock_guard lk(g_mu);
         for (auto& [h, o] : g_objects)
@@ -412,6 +501,65 @@ NTSYS(NtGdiDdDDIQueryVideoMemoryInfo) {
     gp<u64>(p + 0x10)[2] = 0;
     gp<u64>(p + 0x10)[3] = shared ? total / 2 : 0;
     return st::SUCCESS;
+}
+
+// D3DKMT_QUERYSTATISTICS {Type@0, AdapterLuid@4, hProcess@0x10, QueryResult@0x18, Query*@end}
+NTSYS(NtGdiDdDDIQueryStatistics) {
+    u64 p = c.arg(0);
+    if (!p || !is_luid(gp<u32>(p + 4))) return st::INVALID_PARAMETER;
+    u32 type = *gp<u32>(p);
+    bool gpu = *gp<u32>(p + 4) == kGpuLuidLow;
+    u64 out = p + 0x18;
+    auto used_bytes = [] {
+        u64 used = 0;
+        std::lock_guard lk(g_mu);
+        for (auto& [h, o] : g_objects)
+            if (o->type == Object::Allocation) used += o->size;
+        return used;
+    };
+    switch (type) {
+    case 0:  // ADAPTER
+        std::memset(gp<void>(out), 0, 0x108);
+        gp<u32>(out)[0] = 1;            // NbSegments (1 shared aperture segment)
+        gp<u32>(out)[1] = 1;            // NodeCount (1 3D engine node)
+        gp<u32>(out)[2] = gpu ? 1 : 0;  // VidPnSourceCount
+        gp<u32>(out)[3] = 1;            // VSyncEnabled
+        return st::SUCCESS;
+    case 1:  // PROCESS
+        std::memset(gp<void>(out), 0, 0x40);
+        return st::SUCCESS;
+    case 2:  // PROCESS_ADAPTER
+        std::memset(gp<void>(out), 0, 0x40);
+        gp<u32>(out)[0] = 1;
+        gp<u32>(out)[1] = 1;
+        gp<u32>(out)[2] = gpu ? 1 : 0;
+        return st::SUCCESS;
+    case 3: {  // SEGMENT
+        std::memset(gp<void>(out), 0, 0x80);
+        u64 used = used_bytes();
+        gp<u64>(out)[0] = shared_memory_budget();  // CommitLimit
+        gp<u64>(out)[1] = used;                    // BytesCommitted
+        gp<u64>(out)[2] = used;                    // BytesResident
+        *gp<u32>(out + 0x28) = 1;                  // Aperture (shared system memory)
+        return st::SUCCESS;
+    }
+    case 4:  // PROCESS_SEGMENT
+        std::memset(gp<void>(out), 0, 0x40);
+        *gp<u64>(out) = used_bytes();
+        return st::SUCCESS;
+    case 5:  // NODE
+    case 6:  // PROCESS_NODE
+        std::memset(gp<void>(out), 0, 0x60);
+        return st::SUCCESS;
+    case 7:   // VIDPNSOURCE
+    case 8:   // PROCESS_VIDPNSOURCE
+    case 9:   // PROCESS_SEGMENT_GROUP
+    case 10:  // PHYSICAL_ADAPTER
+        std::memset(gp<void>(out), 0, 0x40);
+        return st::SUCCESS;
+    }
+    PN_TRACE("[dxgk] query statistics type %u is not known", type);
+    return st::INVALID_PARAMETER;
 }
 
 // D3DKMT_CONFIGURESHAREDRESOURCE {hDevice, hResource, IsDxgi, hProcess, AllowAccess}
