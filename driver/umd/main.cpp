@@ -110,6 +110,9 @@ struct Device {
 
 Device& dev(Handle h) { return *static_cast<Device*>(h.p); }
 
+template <typename R, typename... A>
+void* fn(R (*f)(A...)) { return reinterpret_cast<void*>(f); }
+
 // The lock, with this device's commands.
 struct Use : Locked {
     Device& d;
@@ -551,9 +554,12 @@ void create_layout(Handle h, const LayoutArgs* a, Handle to, Handle) {
     memcpy(static_cast<void*>(&k + 1), a->elements, a->count * sizeof(LayoutElement));
     u.c.push();
 }
+struct TargetBlendArgs1 { BOOL enable, logic; UINT src, dst, op, src_alpha, dst_alpha, op_alpha, logic_op; u8 mask; };  // Direct3D 11.1
 struct TargetBlendArgs { BOOL enable; UINT src, dst, op, src_alpha, dst_alpha, op_alpha; u8 mask; };
-struct BlendArgs { BOOL coverage, independent; TargetBlendArgs target[8]; };
-void create_blend(Handle h, const BlendArgs* a, Handle to, Handle) {
+template <typename T>
+struct BlendArgs { BOOL coverage, independent; T target[8]; };
+template <typename T>
+void create_blend(Handle h, const BlendArgs<T>* a, Handle to, Handle) {
     Use u(h);
     u32 id = static_cast<Numbered*>(to.p)->id = u.c.new_id(Blends);
     auto& k = u.add<BlendCmd>(Op::CreateBlend);
@@ -641,9 +647,26 @@ void set_slots(Handle h, UINT start, UINT n, const Handle* o) {
     if (!n) return;
     Use u(h);
     auto& k = u.add<BindCmd>(O, n * 4);
-    k.stage = S, k.start = start, k.count = n;
+    k.stage = S, k.start = start, k.count = n, k.parts = 0;
     auto* p = reinterpret_cast<u32*>(&k + 1);
     for (UINT i = 0; i < n; ++i) p[i] = id_of(o[i]);
+    u.c.push();
+}
+
+// Of each buffer the part from first[i] on, in constants of 16 bytes. What lies behind count[i] can still be read.
+template <StageNumber S>
+void set_constants(Handle h, UINT start, UINT n, const Handle* o, const UINT* first, const UINT* count) {
+    if (!first || !count) return set_slots<Op::Constants, S>(h, start, n, o);
+    if (!n) return;
+    Use u(h);
+    auto& k = u.add<BindCmd>(Op::Constants, n * 8);
+    k.stage = S, k.start = start, k.count = n, k.parts = 1;
+    auto* p = reinterpret_cast<u32*>(&k + 1);
+    for (UINT i = 0; i < n; ++i) {
+        auto* r = static_cast<Resource*>(o[i].p);
+        p[i] = id_of(o[i]);
+        p[n + i] = r && first[i] * 16 < r->bytes ? first[i] * 16 : 0;
+    }
     u.c.push();
 }
 
@@ -794,6 +817,21 @@ void clear_uav(Handle h, Handle v, const UINT* x) {
     memcpy(k.u, x, 16);
     u.c.push();
 }
+enum { HtTarget = 2, HtUav = 12 };  // D3D11DDI_HANDLETYPE
+// The whole of a view, or some rectangles.
+void clear_view(Handle h, UINT type, Handle v, const float* f, const RECT* r, UINT n) {
+    if (r && !n) return;
+    if (type == HtTarget && !r) return clear_target(h, v, f);
+    if (type == HtUav && !r) return clear_uav<0>(h, v, reinterpret_cast<const UINT*>(f));
+    if (type != HtTarget) return say("[pntd3d] rectangles of a view of kind %u are not cleared", type);
+    Use u(h);
+    auto& k = u.add<ClearRectsCmd>(Op::ClearRects, n * sizeof *r);
+    k.all.view = id_of(v), k.all.flags = 0, k.count = n;
+    memcpy(k.all.f, f, 16);
+    static_assert(sizeof(RECT) == 16);
+    memcpy(static_cast<void*>(&k + 1), r, n * sizeof *r);
+    u.c.push();
+}
 void generate_mips(Handle h, Handle v) { Use(h).object(Op::GenerateMips, id_of(v)); }
 void copy_count(Handle h, Handle to, UINT offset, Handle view) {
     Use u(h);
@@ -805,7 +843,10 @@ void copy_count(Handle h, Handle to, UINT offset, Handle view) {
     r.gpu_writes = true;
     r.busy = u.c.serial();
 }
-void flush(Handle h) { Use(h).c.flush(); }
+BOOL flush(Handle h, UINT) {
+    Use(h).c.flush();
+    return TRUE;
+}
 
 // ---- queries ----
 
@@ -932,6 +973,7 @@ void destroy_device(Handle h) {
     if (d.present) reinterpret_cast<HRESULT (*)(HANDLE, const HANDLE*)>(d.kernel[15])(d.runtime.p, &d.present);
 }
 void nothing(Handle) {}
+void no_direct_flip(Handle, Handle, Handle, UINT, BOOL* yes) { *yes = FALSE; }
 
 template <int N>
 SIZE_T missing(Handle) {
@@ -1021,12 +1063,56 @@ HRESULT blt(BltArgs* a) {
     return S_OK;
 }
 
+struct Blt1Args { Handle device, to; UINT to_sub, left, top, right, bottom; Handle from; UINT from_sub, from_left, from_top, from_right, from_bottom, flags, rotate; };
+HRESULT blt1(Blt1Args* a) {
+    Use u(a->device);
+    Box b{INT(a->from_left), INT(a->from_top), 0, INT(a->from_right), INT(a->from_bottom), 1};
+    copy_part(u, *static_cast<Resource*>(a->to.p), a->to_sub, a->left, a->top, 0, *static_cast<Resource*>(a->from.p), a->from_sub, &b);
+    return S_OK;
+}
+struct ReclaimArgs { Handle device; const Handle* resources; BOOL* discarded; UINT count; };
+HRESULT reclaim(ReclaimArgs* a) {  // what was offered is still there: nobody took it
+    for (UINT i = 0; a->discarded && i < a->count; ++i) a->discarded[i] = FALSE;
+    return S_OK;
+}
+
+// ---- video ----
+
+// The phone's GPU decodes and converts no video here, and says so: players then decode on the processor and draw the
+// pictures as textures. All they need for that is a device.
+HRESULT no_video(Handle) { return E_NOTIMPL; }
+SIZE_T small(Handle, const void*) { return 64; }
+void no_profiles(Handle, UINT* n) { *n = 0; }
+void no_decoder_format(Handle, const GUID*, UINT, BOOL* yes) { *yes = FALSE; }
+void no_configs(Handle, const void*, UINT* n) { *n = 0; }
+void no_processor_format(Handle, Handle, UINT, UINT* what) { *what = 0; }
+void no_processor(Handle, Handle, UINT* caps) { memset(caps, 0, 9 * sizeof *caps); }
+HRESULT no_protection(Handle, const GUID*, const GUID*, void*) { return HRESULT(0x8876087A); }
+
+struct VideoInput { BOOL relocate; void** funcs; };
+HRESULT sub_object(Handle, UINT id, SIZE_T size, void* in, SIZE_T, void*) {
+    if (id != 2 || size < sizeof(VideoInput)) {
+        say("[pntd3d] no part %u, asked with %u bytes", id, unsigned(size));
+        return E_NOTIMPL;
+    }
+    void** t = static_cast<VideoInput*>(in)->funcs;
+    for (int i = 0; i < kVideoFunctions; ++i) t[i] = fn(no_video);
+    for (int i : {7, 14, 22, 48, 51, 54, 60, 71}) t[i] = fn(small);  // CalcPrivate...Size
+    t[VideoDecoderProfileCount] = fn(no_profiles);
+    t[CheckVideoDecoderFormat] = fn(no_decoder_format);
+    t[VideoDecoderConfigCount] = t[VideoDecoderBufferTypeCount] = fn(no_configs);
+    t[CheckVideoProcessorFormat] = fn(no_processor_format);
+    t[VideoProcessorCaps] = fn(no_processor);
+    t[ContentProtectionCaps] = fn(no_protection);
+    return S_OK;
+}
+
 // ---- the adapter ----
 
-SIZE_T size_device(Handle, const UINT*) { return sizeof(Device); }
+// D3D11_1_DDI_INTERFACE_VERSION of the WDK's d3d10umddi.h: major 11, minor 15. Its build is 0.
+constexpr UINT k11_1 = 11 << 16 | 15;
 
-template <typename R, typename... A>
-void* fn(R (*f)(A...)) { return reinterpret_cast<void*>(f); }
+SIZE_T size_device(Handle, const UINT*) { return sizeof(Device); }
 
 HRESULT create_device(Handle, CreateDeviceArgs* a) {
     Client* client = Client::get();
@@ -1055,10 +1141,11 @@ HRESULT create_device(Handle, CreateDeviceArgs* a) {
     d.present = ctx.context;
 
     void** t = a->funcs;
-    Fill<kFunctions - 1>::at(t);
+    if (a->interface_version >= k11_1) Fill<kFunctions - 1>::at(t);
+    else Fill<Discard - 1>::at(t);
     t[DefaultConstantBufferUpdateSubresourceUP] = t[ResourceUpdateSubresourceUP] = fn(update);
 #define STAGE(p, S)                                                       \
-    t[p##SetConstantBuffers] = fn(set_slots<Op::Constants, S>);           \
+    t[p##SetConstantBuffers] = fn(set_constants<S>);                      \
     t[p##SetShaderResources] = fn(set_slots<Op::Textures, S>);            \
     t[p##SetSamplers] = fn(set_slots<Op::Samplers, S>);                   \
     t[p##SetShader] = fn(set_shader<S>);                                  \
@@ -1120,7 +1207,8 @@ HRESULT create_device(Handle, CreateDeviceArgs* a) {
     t[CalcPrivateElementLayoutSize] = t[CalcPrivateBlendStateSize] = t[CalcPrivateDepthStencilStateSize] = t[CalcPrivateRasterizerStateSize] = t[CalcPrivateSamplerSize] = fn(size_small);
     t[CreateElementLayout] = fn(create_layout);
     t[DestroyElementLayout] = fn(destroy_small<Layouts, Op::DestroyLayout>);
-    t[CreateBlendState] = fn(create_blend);
+    bool later = a->interface_version >= k11_1;
+    t[CreateBlendState] = later ? fn(create_blend<TargetBlendArgs1>) : fn(create_blend<TargetBlendArgs>);
     t[DestroyBlendState] = fn(destroy_small<Blends, Op::DestroyBlend>);
     t[CreateDepthStencilState] = fn(create_depth);
     t[DestroyDepthStencilState] = fn(destroy_small<Depths, Op::DestroyDepth>);
@@ -1143,6 +1231,13 @@ HRESULT create_device(Handle, CreateDeviceArgs* a) {
     t[CheckCounter] = reinterpret_cast<void*>(check_counter);
     t[CheckDeferredContextHandleSizes] = fn(deferred_sizes);
     t[DestroyDevice] = fn(destroy_device);
+    if (later) {
+        t[Discard] = t[AssignDebugBinary] = fn(nothing);
+        t[DynamicConstantBufferMapNoOverwrite] = fn(map);
+        t[CheckDirectFlipSupport] = fn(no_direct_flip);
+        t[ClearView] = fn(clear_view);
+        if (a->sub_object) *static_cast<void**>(a->sub_object) = fn(sub_object);
+    }
 
     d.dxgi = reinterpret_cast<void**>(a->dxgi.callbacks);
     void** g = a->dxgi.funcs;
@@ -1154,13 +1249,20 @@ HRESULT create_device(Handle, CreateDeviceArgs* a) {
     g[5] = fn(fine);       // RotateResourceIdentities: a present copies, so the first buffer stays what is drawn to
     g[6] = fn(blt);
     g[7] = fn(fine);       // ResolveSharedResource
+    if (later) {
+        g[8] = fn(blt1);
+        g[9] = fn(fine);   // OfferResources
+        g[10] = fn(reclaim);
+        for (int i = 11; i < 15; ++i) g[i] = fn(no_video);  // planes of a screen
+    }
     return S_OK;
 }
 
 HRESULT close_adapter(Handle) { return S_OK; }
 HRESULT versions(Handle, UINT32* n, UINT64* v) {
     if (v && *n >= 1) v[0] = 0x000B000A00020009;  // Direct3D 11.0
-    *n = 1;
+    if (v && *n >= 2) v[1] = u64(k11_1) << 32;
+    *n = 2;
     return S_OK;
 }
 HRESULT caps(Handle, const CapsArgs* a) {

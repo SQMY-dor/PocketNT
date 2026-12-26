@@ -44,7 +44,8 @@ constexpr u32 kAdapter = 0x40000040, kGpu = ::gpu::kGpuAdapter;
 constexpr u32 kLuidLow = 0x9A5E, kGpuLuidLow = 0x9A5F, kLuidHigh = 0;
 
 // D3DKMT_ADAPTERINFO {hAdapter, LUID, NumOfSources, bPrecisePresentRegionsPreferred}
-constexpr u32 kAdapterInfo[2][5] = {{kGpu, kGpuLuidLow, kLuidHigh, 1, 0}, {kAdapter, kLuidLow, kLuidHigh, 0, 0}};
+// The one that shows has the display: the software adapter where it is alone.
+constexpr u32 kAdapterInfo[2][5] = {{kGpu, kGpuLuidLow, kLuidHigh, 1, 0}, {kAdapter, kLuidLow, kLuidHigh, 0, 0}}, kAlone[5] = {kAdapter, kLuidLow, kLuidHigh, 1, 0};
 
 std::u16string_view adapter_name(bool gpu) {
     if (!gpu) return u"Microsoft Basic Render Driver";
@@ -116,6 +117,15 @@ bool have_gpu() {
 u32 display_luid() { return have_gpu() ? kGpuLuidLow : kLuidLow; }
 bool is_adapter(u32 h) { return h == kAdapter || (h == kGpu && have_gpu()); }
 bool is_luid(const u32* luid) { return luid[1] == kLuidHigh && (luid[0] == kLuidLow || (luid[0] == kGpuLuidLow && have_gpu())); }
+constexpr u32 kTarget = 0x100;  // the display's number
+// The display shows 60 pictures a second, by the clock: there is no other sign of the real one here.
+constexpr u64 kPicture = 1'000'000'000 / 60;
+u32 blank_lines(u32 height) { return height / 24 + 1; }
+u64 display_clock() {
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return u64(t.tv_sec) * 1'000'000'000 + u64(t.tv_nsec);
+}
 
 void put(u64 at, std::u16string_view v, size_t max_chars = 259) {
     size_t n = std::min(v.size(), max_chars);
@@ -128,7 +138,7 @@ NTSTATUS list_adapters(u64 count_at, u64 list) {
     u32 all = have_gpu() ? 2 : 1;
     if (list) {
         if (n < all) return st::BUFFER_TOO_SMALL;
-        std::memcpy(gp<void>(list), kAdapterInfo[2 - all], all * sizeof kAdapterInfo[0]);
+        std::memcpy(gp<void>(list), all == 1 ? kAlone : kAdapterInfo[0], all * sizeof kAlone);
     }
     n = all;
     return st::SUCCESS;
@@ -331,9 +341,43 @@ NTSYS(NtUserGetDisplayConfigBufferSizes) {
 }
 
 // NtUserQueryDisplayConfig(flags, count of paths*, paths, topology*, ..): the kernel's paths are not
-// the public DISPLAYCONFIG_PATH_INFO but 0xd8 bytes each, which user32 takes apart. We do not know
-// what is in them; a wrong answer makes user32 write past the caller's arrays.
-NTSYS(NtUserQueryDisplayConfig) { return st::NOT_SUPPORTED; }
+// the public DISPLAYCONFIG_PATH_INFO but bigger, and hold the modes too; user32 takes them apart. What is
+// in them was seen from outside: in the answers of a Windows with two displays, and by returning different
+// values here and calling the public QueryDisplayConfig, to see where each comes out. A wrong answer makes user32 write past the caller's arrays, so 26H2,
+// where nobody has looked yet, gets none.
+NTSYS(NtUserQueryDisplayConfig) {
+    if (g_config.build >= 26300) return st::NOT_SUPPORTED;
+    if (!c.arg(1) || !c.arg(2)) return st::INVALID_PARAMETER;
+    u32& n = *gp<u32>(c.arg(1));
+    if (n < 1) return st::BUFFER_TOO_SMALL;
+    n = 1;
+    const u32 w = u32(screen()->width), h = u32(screen()->height), all_w = w + 160, all_h = h + blank_lines(h), rate = all_w * all_h * 60;
+    struct Path {
+        u32 valid[2], unknown0[2], luid[2], source, target;
+        u32 pixel_rate[2], lines[2], pictures[2], active[2], total[2], standard, order;  // DISPLAYCONFIG_VIDEO_SIGNAL_INFO
+        u32 technology, unknown1, width, height, format, unknown2, rotation, scaling, unknown3, x, y;
+        u32 path_w, path_h, unknown4[2], left, top, right, bottom, unknown5[6], unknown6, unknown7[8];
+    } q{};
+    static_assert(sizeof q == 0xD8);
+    q.valid[0] = 0x820B8F, q.valid[1] = 0xE10DF400;  // which of these are there, that it is connected and in use
+    q.luid[0] = display_luid(), q.luid[1] = kLuidHigh;
+    q.target = kTarget;
+    q.pixel_rate[0] = rate;
+    q.lines[0] = rate, q.lines[1] = all_w;
+    q.pictures[0] = 60, q.pictures[1] = 1;
+    q.active[0] = w, q.active[1] = h, q.total[0] = all_w, q.total[1] = all_h;
+    q.standard = 255, q.order = 1;  // none, progressive
+    q.technology = 0x80000000;      // built in
+    q.unknown1 = 5;
+    q.width = w, q.height = h, q.format = 21;  // A8R8G8B8
+    q.unknown2 = 0x300;
+    q.rotation = q.scaling = 1;
+    q.path_w = q.right = w, q.path_h = q.bottom = h;
+    q.unknown6 = 8;
+    std::memcpy(gp<void>(c.arg(2)), &q, sizeof q);
+    if (c.arg(3)) *gp<u32>(c.arg(3)) = 1;  // DISPLAYCONFIG_TOPOLOGY_INTERNAL
+    return st::SUCCESS;
+}
 
 // NtUserDisplayConfigGetDeviceInfo(header {type, size, LUID, id})
 NTSYS(NtUserDisplayConfigGetDeviceInfo) {
@@ -341,6 +385,7 @@ NTSYS(NtUserDisplayConfigGetDeviceInfo) {
     if (!p) return st::INVALID_PARAMETER;
     i32 type = *gp<i32>(p);
     u32 size = *gp<u32>(p + 4);
+    PN_TRACE("    display info %d, %u bytes, of %x:%x, %x", type, size, gp<u32>(p + 8)[1], gp<u32>(p + 8)[0], gp<u32>(p + 8)[2]);
     if (size < 0x14) return st::INVALID_PARAMETER;
     if (type != 1 && !is_luid(gp<u32>(p + 8))) return st::INVALID_PARAMETER;
     bool gpu = *gp<u32>(p + 8) == kGpuLuidLow;
@@ -359,6 +404,11 @@ NTSYS(NtUserDisplayConfigGetDeviceInfo) {
         if (size < 0x114) return st::INVALID_PARAMETER;
         put(p + 0x14, gpu ? u"\\\\?\\ROOT#PocketNT#0000" : u"\\\\?\\ROOT#BasicRender#0000", 127);
         return st::SUCCESS;
+    case 9:  // GET_ADVANCED_COLOR_INFO {flags, encoding: RGB, bits a channel}
+        if (size < 0x20) return st::INVALID_PARAMETER;
+        gp<u32>(p + 0x14)[0] = gp<u32>(p + 0x14)[1] = 0;
+        gp<u32>(p + 0x14)[2] = 8;
+        return st::SUCCESS;
     case -21: {  // to DXGI: the adapter, first as the one that shows, then as the one that draws
         if (size < 0x808) return st::INVALID_PARAMETER;
         std::memset(gp<void>(p + 0x14), 0, size - 0x14);
@@ -369,6 +419,17 @@ NTSYS(NtUserDisplayConfigGetDeviceInfo) {
             gp<u32>(at)[2] = device;
             gp<u32>(at)[6] = gpu ? 1105 : 2000;
             put(at + 0x1C, adapter_name(gpu), 127);
+        }
+        if (gp<u32>(p + 8)[0] == display_luid() && gp<u32>(p + 8)[2] == 0) {  // and its display, or there is no IDXGIOutput
+            const u32 w = u32(screen()->width), h = u32(screen()->height);
+            gp<Rect>(p + 0x66C)[0] = {0, 0, i32(w), i32(h)};
+            put(p + 0x67C, u"\\\\.\\DISPLAY1");
+            // {target, in use, width, height, format, pictures a second x 2, rotation, scaling, rectangle, .., bits a channel}
+            const u32 shown[] = {kTarget, 1, w, h, 4, 60, 1, 1, 1, 0, 0, w, h, 0, 0, 8};
+            std::memcpy(gp<void>(p + 0x77C), shown, sizeof shown);
+            // Red, green, blue and white of sRGB in 1/1024; the darkest, the brightest and the brightest whole picture in 1/10000 nit.
+            const u32 colours[] = {655, 338, 307, 614, 154, 61, 320, 337, 5000, 2700000, 2700000};
+            std::memcpy(gp<void>(p + 0x7C0), colours, sizeof colours);
         }
         return st::SUCCESS;
     }
@@ -600,7 +661,10 @@ NTSYS(NtUserHwndQueryRedirectionInfo) {
 
 // The frame of a flip model swap chain is used up: another one may come, and the program may draw on this
 // one's texture again. Direct3D 12 waits for that by a shared fence {value@0x1E0, handle@0x1F8}.
-static void frame_done(u64 p) {
+// How many frames a device may have under way is counted by a semaphore: PresentLimitSemaphore@0x160. For a
+// swap chain of DirectComposition nothing is there, although the system calls show a wait for the semaphore just
+// before, on the same thread (th; null for other swap chains). Without it every frame after the third would wait for two seconds.
+static void frame_done(u64 p, Thread* th) {
     NTSTATUS s;
     if (u64 h = *gp<u64>(p + 0x1F8))
         if (auto o = ref_as<Shared>(h, pn::ObjType::Graphics, s))
@@ -611,14 +675,46 @@ static void frame_done(u64 p) {
             std::lock_guard lk(wait_mutex());
             sem->add(1, nullptr);
         }
+    if (auto slot = th ? std::move(th->frame_slot) : nullptr; slot && !*gp<u64>(p + 0x160)) {
+        std::lock_guard lk(wait_mutex());
+        slot->add(1, nullptr);
+    }
+}
+
+// Memory for a frame, of an earlier one of the same size if there is one: new memory for each has to be cleared by
+// Linux first, a page at a time.
+static std::shared_ptr<Frame> new_frame(size_t pixels) {
+    static auto& mu = *new std::mutex;  // never destroyed: frames may outlive everything
+    static auto& spare = *new std::vector<std::vector<u32>>;
+    auto f = std::shared_ptr<Frame>(new Frame, [](Frame* old) {
+        if (!old->pixels.empty()) {
+            std::lock_guard lk(mu);
+            if (spare.size() >= 4) spare.erase(spare.begin());
+            spare.push_back(std::move(old->pixels));
+        }
+        delete old;
+    });
+    if (!pixels) return f;
+    {
+        std::lock_guard lk(mu);
+        for (auto& s : spare)
+            if (s.size() == pixels) {
+                f->pixels = std::move(s);
+                std::swap(s, spare.back());
+                spare.pop_back();
+                break;
+            }
+    }
+    f->pixels.resize(pixels);
+    return f;
 }
 
 // A present to DirectComposition. The token at 0x168 {model, ...} says how: 2 is a frame of a swap
 // chain {fence value@0x178, surface handle@0x180}, 7 the end of drawing on the surfaces' texture.
-static NTSTATUS present_composed(u64 p, u32 flags, const std::shared_ptr<Object>& src, bool rgba) {
+static NTSTATUS present_composed(Thread* th, u64 p, u32 flags, const std::shared_ptr<Object>& src, bool rgba) {
     u32 model = *gp<u32>(p + 0x168);
     auto& a = src->what;
-    auto f = std::make_shared<Frame>();
+    auto f = new_frame(model == 2 ? size_t(a.width) * a.height : 0);
     f->width = static_cast<i32>(a.width);
     f->height = static_cast<i32>(a.height);
     if (model == 7) {
@@ -638,8 +734,6 @@ static NTSTATUS present_composed(u64 p, u32 flags, const std::shared_ptr<Object>
     if (u32 n = *gp<u32>(p + 0x494); n && n <= 16 && last && last->width == f->width && last->height == f->height && !last->pixels.empty()) {
         f->pixels = last->pixels;
         parts.assign(gp<Rect>(p + 0x498), gp<Rect>(p + 0x498) + n);
-    } else {
-        f->pixels.resize(size_t(a.width) * a.height);
     }
     for (Rect r : parts) {
         r = intersect(r, {0, 0, f->width, f->height});
@@ -653,7 +747,7 @@ static NTSTATUS present_composed(u64 p, u32 flags, const std::shared_ptr<Object>
     }
     f->opaque = a.format == 88;
     if (!show_frame(*gp<u64>(p + 0x180), f)) return st::INVALID_HANDLE;
-    frame_done(p);
+    frame_done(p, th);
     return st::SUCCESS;
 }
 
@@ -680,7 +774,7 @@ NTSYS(NtGdiDdDDIPresent) {
         if (!g_work_done.wait_for(lk, std::chrono::milliseconds(500), [&] { return ctx->pending == 0 && ctx->work.empty(); }))
             PN_INFO("[dxgk] a frame is not ready after 500 ms");
     }
-    if (!(flags & 1) && !*gp<u64>(p + 8)) return present_composed(p, flags, src, rgba);  // not Blt
+    if (!(flags & 1) && !*gp<u64>(p + 8)) return present_composed(c.th, p, flags, src, rgba);  // not Blt
     UserGuard lock;
     Window* w = window(*gp<u64>(p + 8));
     if (!w) return st::INVALID_PARAMETER;
@@ -694,7 +788,7 @@ NTSYS(NtGdiDdDDIPresent) {
     u64 h = window_dc(w, false);
     if (auto d = dc_get(h)) put_frame(*d, to, *b, from, rgba);
     release_dc(h);
-    if (!(flags & 1)) frame_done(p);
+    if (!(flags & 1)) frame_done(p, nullptr);  // a window's swap chain names its semaphore
     return st::SUCCESS;
 }
 
@@ -703,13 +797,22 @@ NTSYS(NtGdiDdDDIPresent) {
 NTSYS(NtGdiDdDDIGetScanLine) {
     u64 p = c.arg(0);
     if (!p || !is_adapter(*gp<u32>(p))) return st::INVALID_PARAMETER;
-    timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    constexpr u64 kPicture = 1'000'000'000 / 60;
-    u64 height = static_cast<u64>(screen()->height), blank = height / 24 + 1;
-    u64 line = (u64(t.tv_sec) * 1'000'000'000 + u64(t.tv_nsec)) % kPicture * (height + blank) / kPicture;
+    u64 height = static_cast<u64>(screen()->height), blank = blank_lines(u32(height));
+    u64 line = display_clock() % kPicture * (height + blank) / kPicture;
     *gp<u8>(p + 8) = line >= height;
     *gp<u32>(p + 0xC) = static_cast<u32>(line >= height ? 0 : line);
+    return st::SUCCESS;
+}
+
+// D3DKMT_WAITFORVERTICALBLANKEVENT {hAdapter, hDevice, source}: browsers begin a picture when this returns. Where it
+// fails they sleep instead, after the work is done, and miss every other picture.
+NTSYS(NtGdiDdDDIWaitForVerticalBlankEvent) {
+    u64 p = c.arg(0);
+    if (!p || !is_adapter(*gp<u32>(p)) || *gp<u32>(p + 8)) return st::INVALID_PARAMETER;
+    const u64 now = display_clock(), height = static_cast<u64>(screen()->height), all = height + blank_lines(u32(height));
+    const u64 blank = now / kPicture * kPicture + kPicture * height / all, until = blank > now ? blank : blank + kPicture;
+    timespec t{time_t(until / 1'000'000'000), long(until % 1'000'000'000)};
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &t, nullptr) == EINTR) {}
     return st::SUCCESS;
 }
 

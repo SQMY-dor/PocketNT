@@ -59,7 +59,9 @@ bool log_details() {
     if (full.load(std::memory_order_relaxed)) return false;
     struct stat st;
     if (fstat(g_log_fd, &st) != 0 || st.st_size < limit) return true;
-    full = true;
+    if (!full.exchange(true, std::memory_order_relaxed)) {
+        logf("[log] detail limit reached (%ld bytes); keeping errors only", limit);
+    }
     return false;
 }
 

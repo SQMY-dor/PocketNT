@@ -16,6 +16,7 @@
 
 #include "file.hpp"
 #include "log.hpp"
+#include "oldcpu.hpp"
 #include "vm.hpp"
 
 namespace pn {
@@ -155,6 +156,9 @@ static NTSTATUS parse_headers(int fd, const u8* hdr, ssize_t n, ImageInfo& out, 
     const u8* dirs = oh + (wide ? 0x70 : 0x60);
     const u32 ndirs = rd<u32>(dirs - 4);
     auto dir = [&](u32 i) { return i < ndirs && dirs + 8 * i + 8 <= hdr + n ? rd<u32>(dirs + 8 * i) : 0u; };
+    out.functions_rva = dir(3);
+    out.functions_size = out.functions_rva ? rd<u32>(dirs + 3 * 8 + 4) : 0;
+    if (u64{out.functions_rva} + out.functions_size > out.size_of_image) out.functions_size = 0;
     out.reloc_rva = dir(5);
     out.reloc_size = out.reloc_rva ? rd<u32>(dirs + 5 * 8 + 4) : 0;
     config_rva = dir(10);
@@ -250,6 +254,20 @@ static void write_base(u8* image, const ImageInfo& img, u64 base) {
     }
 }
 
+// For POCKETNT_OLD_CPU, in the functions that the exception directory names: between them there is data that looks like
+// any instruction.
+static void without_atomics(u8* image, const ImageInfo& img) {
+    for (u32 i = 0; i + 8 <= img.functions_size; i += 8) {
+        const u32 at = img.functions_rva + i, begin = rd<u32>(image + at), how = rd<u32>(image + at + 4);
+        u32 size = (how >> 2 & 0x7FF) * 4;  // packed unwind data has the length, else the record it leads to
+        if (!(how & 3)) {
+            if (u64{how} + 4 > img.size_of_image) continue;
+            size = (rd<u32>(image + how) & 0x3FFFF) * 4;
+        }
+        if (begin && !(begin & 3) && u64{begin} + size <= img.size_of_image) take_atomics_away(image + begin, size);
+    }
+}
+
 // The image as it is in memory when it is at `base`, into writable zeros.
 static bool lay_out(const Section& sec, u8* image, u64 base) {
     const ImageInfo& img = sec.img;
@@ -260,6 +278,7 @@ static bool lay_out(const Section& sec, u8* image, u64 base) {
         if (raw && sc.raw_off && !full_pread(sec.fd, image + sc.va, raw, sc.raw_off)) return false;
     }
     make_changes(image, img.size_of_image, img.changes);
+    if (old_cpu()) without_atomics(image, img);
     if (base != img.image_base) {
         relocate(image, img, base - img.image_base, [](u32) {});
         write_base(image, img, base);
@@ -480,7 +499,7 @@ void tidy_shared_images() {
 
 void images_init(const std::string& root, bool tidy) {
     if (const char* e = std::getenv("POCKETNT_SHARED_IMAGES"); e && *e == '0') return;
-    g_images = root + ".images";
+    g_images = root + (old_cpu() ? ".images-old-cpu" : ".images");
     if (mkdir(g_images.c_str(), 0700) != 0 && errno != EEXIST) return g_images.clear();
     for (const char* d : {"/Windows/", "/Program Files/", "/Program Files (x86)/", "/Program Files (Arm)/"})
         g_installed.push_back(root + d);

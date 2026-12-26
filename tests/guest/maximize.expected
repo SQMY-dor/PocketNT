@@ -1,0 +1,3 @@
+hidden, SC_MAXIMIZE: visible yes, maximized yes
+hidden and maximized, SC_MAXIMIZE: visible no, maximized yes
+[exit 0]

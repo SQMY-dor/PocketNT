@@ -102,6 +102,14 @@ bool on_taskbar(HWND w) {
     return !(ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) && !GetWindow(w, GW_OWNER) && GetWindowTextLengthW(w) > 0;
 }
 
+// A window that covers the whole screen, as a video or a game does, has it to itself.
+static bool whole_screen(HWND w) {
+    if (!w || w == g_desktop || !IsWindowVisible(w) || GetWindowThreadProcessId(w, nullptr) == GetCurrentThreadId()) return false;
+    RECT r;
+    GetWindowRect(w, &r);
+    return r.left <= 0 && r.top <= 0 && r.right >= GetSystemMetrics(SM_CXSCREEN) && r.bottom >= GetSystemMetrics(SM_CYSCREEN);
+}
+
 // Brings the list up to date; windows keep their places and new ones go last.
 static void refresh() {
     std::vector<HWND> now;
@@ -121,6 +129,8 @@ static void refresh() {
     else if (process != GetCurrentProcessId() || front == g_desktop) g_active = nullptr;
     for (Button &b : g_buttons)
         if (b.window == g_active) b.alert = false;
+    const bool away = whole_screen(front ? GetAncestor(front, GA_ROOT) : nullptr);
+    if (away == static_cast<bool>(IsWindowVisible(g_window))) ShowWindow(g_window, away ? SW_HIDE : SW_SHOWNOACTIVATE);
 }
 
 HICON icon_of(HWND w) {

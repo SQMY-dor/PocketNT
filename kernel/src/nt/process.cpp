@@ -289,6 +289,7 @@ NTSYS(NtSetInformationProcess) {
         set_priority_class(rp ? rp->host_pid : getpid(), gp<u8>(c.arg(2))[ex ? 2 : 1]);
         return st::SUCCESS;
     }
+    // Routine classes accepted without log spam so .NET/Electron startups do not flood POCKETNT_LOG_LIMIT.
     switch (c.arg32(1)) {
         case 0x0C:  // ProcessDefaultHardErrorMode
         case 0x31:  // ProcessConsoleHostProcess

@@ -143,6 +143,8 @@ Environment variables for debugging:
 | --- | --- |
 | `POCKETNT_LOGTIME=1` | the time in front of each line, on one clock for all processes |
 | `POCKETNT_STACK=NtService` | who calls this service (needs `-vv`) |
+| `POCKETNT_SLOW=300` | every system call that takes this many milliseconds, and who called it |
+| `POCKETNT_COUNT=10` | every that many seconds, which services each process called most, and how long they took |
 | `POCKETNT_HRTRACE=a.dll,b.dll` | every failing result these modules' status checks see |
 | `POCKETNT_BREAK=a.dll+rva,...` | the registers whenever this code is reached |
 | `POCKETNT_BREAKMEM=1` | with `POCKETNT_BREAK`, also the memory around what `x2` points to |
@@ -177,15 +179,22 @@ those tests. Most are scripts. The programs among them are in `tests/guest/src`:
 | `graphics` | Windows with Direct3D (both present models), Direct2D and DirectWrite, and DirectComposition: pixels on the screen, with WARP and with the GPU |
 | `gpu` | 41 scenes, drawn with WARP and with the GPU and compared. `gpu.exe SCENE -v` runs one, `gpu.exe -b` measures frame times |
 | `direct3d` | Direct3D 12 (30 frames) and Direct3D 9 in a window, by WARP |
+| `display` | The display through `QueryDisplayConfig` and DXGI and the pace of `WaitForVBlank` |
+| `clock` | The performance counter and the precise times, against each other and across threads. `clock.exe x` also measures what asking costs |
 | `sound` | Playing by WASAPI, waveOut, DirectSound and Media Foundation, and what comes out |
 | `forms` | A WinForms and a WPF window, compiled on the device: controls act, pixels are right |
 | `msi` | A package made on the device is installed and removed |
 | `changes` | Directory change notifications, file attributes and times |
 | `sharing` | Share modes, and files that are mapped, run or deleted while open |
+| `profile` | `LoadUserProfile` keeps the person's own profile |
+| `video` | A Direct3D device for video, and what 11.1 added: part of a view cleared, constants from an offset |
+| `textscale` | Text under a world transform that enlarges, as Qt draws it |
+| `placement` | `GetWindowPlacement` with a work area smaller than the screen |
 | `threads` | Suspending, inspecting, redirecting and ending threads |
 | `messages` | Messages between threads and processes, timeouts, programs that hang |
 | `winhooks` | Window hooks, and the hook of the message loop |
 | `hotkeys` | Hot keys and the shell hook |
+| `maximize` | `SC_MAXIMIZE` sent to a hidden window, with and without the maximized style |
 | `look` | What windows and controls look like |
 
 ```bash
@@ -219,8 +228,16 @@ All but `test_gpu.sh` run in the Android emulator too, on a Mac with an Apple ch
   that the kernel answers. In a root only for the emulator, replace these instructions (`0xD53B9D00` with the
   register in the low five bits) in all DLLs and programs by `mrs x, cntvct_el0` (`0xD53BE040`).
 
+Without a phone, `PNT_DIR=… ./scripts/test_local.sh` runs the guest tests on an ARM64 computer with Linux, but for those of the
+GPU, sound and the network. GitHub does that for every pull request, with a Windows that `scripts/get_windows.py` and `pntsetup`
+get from Microsoft and install for the run; nothing of it is kept ([build.yml](../.github/workflows/build.yml) has the steps).
+
 `OLD_LINUX=1 ./scripts/test_device.sh` runs the tests without what Linux got after 4.14, as on many phones with Android 12
 (`kernel/src/oldlinux.hpp`).
+
+`OLD_CPU=1 ./scripts/test_device.sh` runs them as on a processor of ARMv8.0, which most budget phones up to the Snapdragon 680
+have: the atomic instructions of ARMv8.1 in Windows and in programs are made illegal, and the kernel does their work
+(`kernel/src/oldcpu.hpp`). It uses about 100 MB for libraries of its own in `rootfs.images-old-cpu`.
 
 ```bash
 ./scripts/check_images.py

@@ -31,7 +31,9 @@ final class Kernel {
     private Process proc;
     private String socket;
     private volatile boolean driveD;
-    private volatile Integer exit;      // how the last session's process ended, null while it runs
+    private volatile Integer exit;
+    private String why = "?";      // the last session's last words
+    static final int LOGS = 3;     // of sessions that are kept      // how the last session's process ended, null while it runs
     private volatile long began, seen;  // when it was started, and when its desktop was seen
 
     Kernel(Context ctx) {
@@ -103,7 +105,29 @@ final class Kernel {
     }
 
     File log() {
-        return new File(ctx.getFilesDir(), "pocketnt.log");
+        return log(0);
+    }
+
+    /** The log of the session that runs or ran last (0), or of one before it. */
+    File log(int ago) {
+        return new File(ctx.getFilesDir(), ago == 0 ? "pocketnt.log" : "pocketnt." + ago + ".log");
+    }
+
+    /** Begins a new log. Who comes to report a problem has often started Windows again since, so some old ones stay. */
+    private void nextLog() {
+        for (int i = LOGS - 1; i > 0; i--) if (log(i - 1).isFile() && !log(i - 1).renameTo(log(i))) log(i).delete();
+        log().delete();
+        note("PocketNT " + Updates.version(ctx) + (Gpu.unfit() ? ", without the GPU" : ""));
+    }
+
+    /** A line of the app's own in the log. */
+    private void note(String what) {
+        try {
+            Files.write(log().toPath(), String.format(java.util.Locale.ROOT, "[app] %s, %.3f in this log: %s\n",
+                    java.time.Instant.now(), SystemClock.uptimeMillis() % 10_000_000 / 1000.0, what).getBytes(java.nio.charset.StandardCharsets.UTF_8), java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
+        } catch (IOException e) {
+            Log.i(TAG, "log: " + e);
+        }
     }
 
     boolean installed() {
@@ -160,7 +184,7 @@ final class Kernel {
         stop();
         String unfit = unfit(ctx);
         if (unfit != null) throw new IOException(unfit);
-        log().delete();
+        nextLog();
         updatePrograms();
         socket = "pocketnt." + android.os.Process.myPid() + "." + System.nanoTime();
         List<String> cmd = new ArrayList<>();
@@ -186,6 +210,7 @@ final class Kernel {
         pb.environment().put("POCKETNT_SCREEN_SIZE", width + "x" + height);
         pb.environment().put("POCKETNT_DPI", String.valueOf(dpi));
         pb.environment().put("POCKETNT_LOG_LIMIT", "2000000");
+        pb.environment().put("POCKETNT_LOGTIME", "1");
         if (Gpu.unfit()) {
             pb.environment().put("POCKETNT_GPU", "0");
         } else if (Gpu.fits()) {
@@ -206,7 +231,9 @@ final class Kernel {
                 int code = p.waitFor();
                 synchronized (this) {
                     if (proc != p) return;  // we ended it
+                    why = lastLine();
                     exit = code;
+                    note("ended with " + code);
                     notifyAll();
                 }
                 Log.i(TAG, "the session ended with " + code);
@@ -220,7 +247,9 @@ final class Kernel {
 
     /** The desktop can be seen. */
     void hasDesktop() {
-        if (seen == 0) seen = SystemClock.elapsedRealtime();
+        if (seen != 0) return;
+        seen = SystemClock.elapsedRealtime();
+        note("the desktop is seen");
     }
 
     boolean desktopSeen() {
@@ -243,7 +272,7 @@ final class Kernel {
         if (code == null) return ctx.getString(R.string.lost_about);
         if (code == 128 + OsConstants.SIGKILL) return ctx.getString(R.string.lost_killed);
         if (code == 128 + OsConstants.SIGSYS) return ctx.getString(R.string.lost_forbidden);
-        if (code == 127) return ctx.getString(R.string.lost_fatal, lastLine());
+        if (code == 127) return ctx.getString(R.string.lost_fatal, why);
         if (code > 128) return ctx.getString(R.string.lost_crashed, code - 128);
         return ctx.getString(R.string.lost_about);
     }
@@ -252,7 +281,7 @@ final class Kernel {
     private String lastLine() {
         try {
             String[] lines = new String(Files.readAllBytes(log().toPath()), java.nio.charset.StandardCharsets.UTF_8).trim().split("\n");
-            String last = lines[lines.length - 1];
+            String last = Report.plain(lines[lines.length - 1]);
             return last.substring(0, Math.min(last.length(), 200));
         } catch (IOException e) {
             return "?";

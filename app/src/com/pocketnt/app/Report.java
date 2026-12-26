@@ -6,35 +6,51 @@ import android.app.AlertDialog;
 import android.app.ApplicationExitInfo;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Build;
+import android.provider.MediaStore;
 import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.BufferedReader;
+import java.io.BufferedWriter;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
-import java.io.StringWriter;
 import java.io.RandomAccessFile;
+import java.io.StringWriter;
+import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.LinkedHashMap;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * What somebody else needs to know to find a mistake on this phone: the phone, its GPU, how Windows started and ended, and
- * the log. The user sees all of it before it goes anywhere, and is the one who sends it. Names of the user's files and
- * web addresses are taken out.
+ * the log. What is shown is short enough for a form; the file with it has the whole logs, of the sessions before too. The
+ * user sees it before it goes anywhere, and is the one who sends it. Names of the user's files and web addresses are taken
+ * out.
  */
 final class Report {
     private static final String NEW_ISSUE = "https://github.com/everettjf/PocketNT/issues/new";
-    private static final int HEAD = 8000, TAIL = 24000;  // of the log; GitHub takes 65536 characters
+    private static final int HEAD = 6000, KEY = 12000, TAIL = 14000;  // of the log; GitHub takes 65536 characters
+    private static final int MOST = 3 << 20;  // of a log in the file, from its beginning and from its end; GitHub takes 25 MB
+    private static final String FOLDER = WindowsImage.FOLDER;
+    private static final int MAX_KEY_ENTRIES = 256;
 
     private Report() { }
 
@@ -57,15 +73,94 @@ final class Report {
         s.setBackgroundColor(0xFF0A1530);
         s.addView(t);
         new AlertDialog.Builder(a).setTitle(R.string.report_title).setView(s)
-                .setPositiveButton(R.string.report_github, (d, w) -> {
+                .setPositiveButton(R.string.report_github, (d, w) -> save(a, report, (file, name) -> {
                     a.getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("PocketNT", "```\n" + report + "\n```"));
-                    Toast.makeText(a, R.string.report_copied, Toast.LENGTH_LONG).show();
-                    Help.open(a, form(a));
-                })
-                .setNeutralButton(R.string.report_share, (d, w) -> a.startActivity(Intent.createChooser(
-                        new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_SUBJECT, "PocketNT")
-                                .putExtra(Intent.EXTRA_TEXT, report), null)))
+                    if (file == null) Toast.makeText(a, R.string.report_copied, Toast.LENGTH_LONG).show();
+                    if (file == null) Help.open(a, form(a));
+                    else new AlertDialog.Builder(a).setTitle(R.string.report_saved).setMessage(a.getString(R.string.report_attach, FOLDER + "/" + name))
+                            .setPositiveButton(R.string.report_open, (e, x) -> Help.open(a, form(a)))
+                            .setNegativeButton(R.string.close, null).show();
+                }))
+                .setNeutralButton(R.string.report_share, (d, w) -> save(a, report, (file, name) -> {
+                    Intent i = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_SUBJECT, "PocketNT");
+                    if (file == null) i.putExtra(Intent.EXTRA_TEXT, report);
+                    else i.putExtra(Intent.EXTRA_STREAM, file).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            .setClipData(ClipData.newRawUri(name, file));
+                    a.startActivity(Intent.createChooser(i, null));
+                }))
                 .setNegativeButton(R.string.close, null).show();
+    }
+
+    // ---- The file ----
+
+    private interface Saved {
+        void at(Uri file, String name);
+    }
+
+    /** Writes the report with the whole logs into a file in the phone's Download folder; null if that does not work. */
+    private static void save(Activity a, String report, Saved then) {
+        Context ctx = a.getApplicationContext();
+        Kernel kernel = Session.get(a).kernel;
+        String name = "PocketNT-" + Updates.version(ctx) + "-" + Build.MODEL.replaceAll("[^A-Za-z0-9-]+", "-") + "-"
+                + new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new java.util.Date()) + ".txt";
+        new Thread(() -> {
+            Uri file = null;
+            try {
+                file = write(ctx, name, report, kernel);
+            } catch (IOException | RuntimeException e) {
+                android.util.Log.i(Kernel.TAG, "the report is not saved: " + e);
+            }
+            Uri f = file;
+            a.runOnUiThread(() -> {
+                if (!a.isDestroyed()) then.at(f, name);
+            });
+        }, "report").start();
+    }
+
+    private static Uri write(Context ctx, String name, String report, Kernel kernel) throws IOException {
+        ContentValues v = new ContentValues();
+        v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+        v.put(MediaStore.MediaColumns.MIME_TYPE, "text/plain");
+        v.put(MediaStore.MediaColumns.RELATIVE_PATH, FOLDER);
+        Uri file = ctx.getContentResolver().insert(MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), v);
+        if (file == null) throw new IOException(FOLDER);
+        try (OutputStream to = ctx.getContentResolver().openOutputStream(file)) {
+            if (to == null) throw new IOException(FOLDER);
+            Writer out = new BufferedWriter(new OutputStreamWriter(to, StandardCharsets.UTF_8));
+            out.write(report);
+            for (int i = 0; i < Kernel.LOGS; i++) {
+                if (!kernel.log(i).isFile()) continue;
+                out.write("\n\n======== Windows, " + (i == 0 ? "the last start" : "started " + i + " before that") + " ========\n");
+                copy(new FileInputStream(kernel.log(i)), kernel.log(i).length(), out);
+            }
+            // What Android and its drivers said to this app, and what the app said.
+            out.write("\n\n======== Android ========\n");
+            Process logcat = new ProcessBuilder("logcat", "-d", "-t", "3000", "-v", "time").redirectErrorStream(true).start();
+            copy(logcat.getInputStream(), 0, out);
+            out.flush();
+        } catch (IOException | RuntimeException e) {
+            ctx.getContentResolver().delete(file, null, null);
+            throw e;
+        }
+        return file;
+    }
+
+    /** Line by line, without what is the user's own. Of one that is too long the middle is left out. */
+    private static void copy(InputStream from, long size, Writer out) throws IOException {
+        try (BufferedReader in = new BufferedReader(new InputStreamReader(from, StandardCharsets.UTF_8))) {
+            long at = 0, skipped = 0;
+            for (String line; (line = in.readLine()) != null; ) {
+                at += line.length() + 1;
+                if (at > MOST && at < size - MOST) {
+                    skipped++;
+                    continue;
+                }
+                if (skipped > 0) out.write("... " + skipped + " lines left out\n");
+                skipped = 0;
+                out.write(clean(line));
+                out.write('\n');
+            }
+        }
     }
 
     /** The project's form for a phone, with the lines about the phone filled in. */
@@ -145,18 +240,145 @@ final class Report {
     private static String log(File f) {
         try (RandomAccessFile in = new RandomAccessFile(f, "r")) {
             long size = in.length();
-            if (size <= HEAD + TAIL) return part(in, 0, (int) size);
-            return part(in, 0, HEAD) + "\n... " + (size - HEAD - TAIL) + " bytes left out ...\n" + part(in, size - TAIL, TAIL);
+            if (size <= HEAD + TAIL) return new String(readBytes(in, 0, (int) size), StandardCharsets.UTF_8);
+
+            // Slice on raw '\n' byte boundaries so multi-byte UTF-8 characters are never split.
+            byte[] headRaw = readBytes(in, 0, HEAD);
+            int headEnd = lastNewline(headRaw);
+            if (headEnd <= 0) headEnd = headRaw.length;
+
+            int tailMax = (int) Math.min(TAIL, size - headEnd);
+            long tailRawStart = size - tailMax;
+            byte[] tailRaw = readBytes(in, tailRawStart, tailMax);
+            int tailSkip = firstNewline(tailRaw);
+            long tailStart = tailSkip >= 0 && tailSkip + 1 < tailRaw.length ? tailRawStart + tailSkip + 1 : tailRawStart;
+            int tailOffset = (int) (tailStart - tailRawStart);
+
+            String head = new String(headRaw, 0, headEnd, StandardCharsets.UTF_8);
+            String tail = new String(tailRaw, tailOffset, tailRaw.length - tailOffset, StandardCharsets.UTF_8);
+            long skipped = Math.max(0, tailStart - headEnd);
+            String key = extractKeyLines(in, headEnd, tailStart, KEY);
+
+            StringBuilder out = new StringBuilder(head.length() + key.length() + tail.length() + 128);
+            out.append(head);
+            if (!head.endsWith("\n")) out.append('\n');
+            out.append("... ").append(skipped).append(" bytes omitted");
+            if (!key.isEmpty()) out.append(" (key lines below) ...\n").append(key).append("\n... tail ...\n");
+            else out.append(" ...\n");
+            out.append(tail);
+            return out.toString();
         } catch (IOException e) {
             return "";
         }
     }
 
-    private static String part(RandomAccessFile in, long at, int n) throws IOException {
+    private static byte[] readBytes(RandomAccessFile in, long at, int n) throws IOException {
         byte[] b = new byte[n];
         in.seek(at);
         in.readFully(b);
-        return new String(b, StandardCharsets.UTF_8);
+        return b;
+    }
+
+    private static int lastNewline(byte[] b) {
+        for (int i = b.length - 1; i >= 0; i--) if (b[i] == '\n') return i + 1;
+        return -1;
+    }
+
+    private static int firstNewline(byte[] b) {
+        for (int i = 0; i < b.length; i++) if (b[i] == '\n') return i;
+        return -1;
+    }
+
+    /** A line of the log without its process and its time. */
+    static String plain(String line) {
+        return stripPidPrefix(line).replaceFirst("^ *\\d{1,4}\\.\\d{3} ", "");
+    }
+
+    private static String stripPidPrefix(String line) {
+        if (line.length() < 4 || line.charAt(0) != '<') return line;
+        int i = 1;
+        while (i < line.length() && line.charAt(i) >= '0' && line.charAt(i) <= '9') i++;
+        if (i == 1 || i >= line.length() || line.charAt(i) != '>') return line;
+        i++;
+        while (i < line.length() && line.charAt(i) == ' ') i++;
+        return line.substring(i);
+    }
+
+    /** Whether a line in the skipped middle should be kept in a report. */
+    static boolean isKeyLine(String line) {
+        if (line.isEmpty()) return false;
+        if (line.contains("[exception]") || line.contains("[crash]") || line.contains("[fastfail]")
+                || line.contains("terminating with") || line.contains("[gpu]")
+                || line.contains("[log] detail limit reached")
+                || line.contains("is not implemented") || line.contains("not supported")
+                || line.contains("Permission denied") || line.contains("access denied")
+                || line.contains("[process] started ")) {
+            return true;
+        }
+        int exit = line.indexOf("exit status ");
+        if (exit >= 0 && !line.endsWith("0x0") && !line.endsWith(" 0")) return true;
+        int exited = line.indexOf("exited with ");
+        return exited >= 0 && !line.endsWith("0x0") && !line.endsWith(" 0");
+    }
+
+    /** Streams the omitted range and keeps deduplicated key lines with repeat counts. */
+    static String extractKeyLines(RandomAccessFile in, long from, long to, int maxBytes) throws IOException {
+        if (to <= from || maxBytes <= 0) return "";
+        Map<String, Integer> counts = new LinkedHashMap<>();
+        boolean capped = false;
+        byte[] chunk = new byte[16384];
+        byte[] lineBuf = new byte[512];
+        int lineLen = 0;
+        in.seek(from);
+        long left = to - from;
+        while (left > 0) {
+            int n = in.read(chunk, 0, (int) Math.min(chunk.length, left));
+            if (n <= 0) break;
+            left -= n;
+            for (int i = 0; i < n; i++) {
+                byte b = chunk[i];
+                if (b == '\n') {
+                    if (lineLen > 0) {
+                        String line = new String(lineBuf, 0, lineLen, StandardCharsets.UTF_8);
+                        lineLen = 0;
+                        if (isKeyLine(line)) {
+                            String norm = plain(line);
+                            Integer prev = counts.get(norm);
+                            if (prev != null) counts.put(norm, prev + 1);
+                            else if (counts.size() < MAX_KEY_ENTRIES) counts.put(norm, 1);
+                            else capped = true;
+                        }
+                    }
+                } else if (b != '\r' && lineLen < lineBuf.length) {
+                    lineBuf[lineLen++] = b;
+                }
+            }
+        }
+        if (lineLen > 0) {
+            String line = new String(lineBuf, 0, lineLen, StandardCharsets.UTF_8);
+            if (isKeyLine(line)) {
+                String norm = plain(line);
+                Integer prev = counts.get(norm);
+                if (prev != null) counts.put(norm, prev + 1);
+                else if (counts.size() < MAX_KEY_ENTRIES) counts.put(norm, 1);
+                else capped = true;
+            }
+        }
+        if (counts.isEmpty()) return "";
+        StringBuilder out = new StringBuilder();
+        int used = 0;
+        for (Map.Entry<String, Integer> e : counts.entrySet()) {
+            String row = e.getValue() > 1 ? e.getKey() + " (x" + e.getValue() + ")\n" : e.getKey() + "\n";
+            int len = row.getBytes(StandardCharsets.UTF_8).length;
+            if (used + len > maxBytes) {
+                capped = true;
+                break;
+            }
+            out.append(row);
+            used += len;
+        }
+        if (capped) out.append("... (more key lines omitted)\n");
+        return out.toString().trim();
     }
 
     /** Without the names of the user's files, web addresses and mail addresses. */

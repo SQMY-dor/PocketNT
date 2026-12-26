@@ -151,8 +151,11 @@
     <!-- New versions, and the report -->
     <string name="help_updates">Check for a new version (this is %1$s)</string>
     <string name="report_title">Check it, then send it</string>
-    <string name="report_github">Copy and open GitHub</string>
+    <string name="report_github">Save and open GitHub</string>
     <string name="report_share">Share</string>
+    <string name="report_saved">The log is saved</string>
+    <string name="report_attach">It is a text file on your phone:\n\n%1$s\n\nPlease attach it to the last field of the form on GitHub: tap the field, then \"Paste, drop, or click to add files\". Names of your files and web addresses are taken out; you can open it before you send it.</string>
+    <string name="report_open">Open GitHub</string>
     <string name="report_copied">The report is copied. Paste it into the last field of the form.</string>
     <string name="update_title">PocketNT %1$s is out</string>
     <string name="update_about">You have %1$s. Download the new version and open it to install it; Windows and your files stay.</string>

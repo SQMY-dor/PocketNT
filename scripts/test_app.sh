@@ -117,7 +117,7 @@ fi
 
 start "--es gpu 'no test'"
 if ! wait_for 'shell$' 40; then r="no desktop"
-elif ! adb shell "run-as $ID sh -c 'cat /proc/[0-9]*/environ 2>/dev/null'" | tr '\0' '\n' | grep '^POCKETNT_GPU=0' >/dev/null; then r="with the GPU"
+elif ! adb shell "run-as $ID sh -c 'cat /proc/[0-9]*/environ 2>/dev/null; true'" | tr '\0' '\n' | grep '^POCKETNT_GPU=0' >/dev/null; then r="with the GPU"
 else r=; fi
 result "without the GPU" "$r"
 
@@ -128,6 +128,8 @@ result "Windows is killed" "$r"
 start
 wait_for 'shell$' 40 && r= || r="no desktop"
 result "and starts again" "$r"
+adb shell "run-as $ID grep -a '^.app. .*ended with 137' files/pocketnt.1.log" | grep -q . && r= || r="not in the log before"
+result "the log of the killed one stays" "$r"
 result "no faults then" "$(faults)"
 
 adb shell am force-stop "$ID"

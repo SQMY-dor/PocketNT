@@ -16,7 +16,7 @@ namespace pn::win32k {
 namespace {
 
 constexpr u32 IBEAM = 32513;
-constexpr u64 kLook = 1500, kBlink = 1700;  // ms: how long after a click, and when a caret must have been seen again
+constexpr u64 kLook = 2500, kBlink = 1700;  // ms: how long after a click, and when a caret must have been seen again
 
 bool alike(u32 a, u32 b) {
     for (int sh : {16, 8, 0})
@@ -137,7 +137,9 @@ void DrawnCaret::before(const u32* px, i32 w, i32 h, u64 view, const Rect& dirty
         s.looking = s.found = false;
         return;
     }
-    Rect zone = intersect(intersect(dirty, top->rect()), Rect{1, 0, w - 1, h});
+    // What changed may be the caret and nothing else: what is beside it tells that it is one.
+    const Rect wide{dirty.left - dp(8), dirty.top - dp(8), dirty.right + dp(8), dirty.bottom + dp(8)};
+    Rect zone = intersect(intersect(dirty.empty() ? dirty : wide, top->rect()), Rect{1, 0, w - 1, h});
     if (!s.looking) {  // it stays in its line or goes to one near by
         const i32 lines = 3 * s.at.height();
         zone = intersect(zone, Rect{zone.left, s.at.top - lines, zone.right, s.at.bottom + lines});

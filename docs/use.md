@@ -9,6 +9,15 @@
 | one finger moves | scrolling, or a title bar that is dragged |
 | long press, then move | a drag with the left button |
 | two fingers | zoom, moving the picture, and scrolling |
+| three fingers, up or down | all windows, or the desktop |
+| three fingers, left or right | the next window, or the one before |
+| tap with three fingers | Start |
+| four fingers, left or right | the window to that side of the screen |
+| four fingers, up or down | the window larger or smaller |
+| tap with four fingers | the notification area |
+
+Three and four fingers work while the picture is not zoomed, and only where Android does not take them for itself: many phones
+make a screenshot with three. Their settings can turn that off.
 
 The **keyboard** appears when you tap where text goes, in Edge too, with a row for Esc, Tab, Ctrl, Alt and other keys above it.
 
@@ -25,8 +34,9 @@ the log, and help and feedback.
   PocketNT from other apps, and handed to them with *Open in Android* and *Share with Android* in Explorer's menu.
 - **Install Windows again** gives you a new Windows, in another language if you like. What is on the desktop and in Documents,
   Downloads, Pictures, Music and Videos stays; programs and settings go.
-- **Help and feedback** → *Report a problem* shows a report about the phone and the last start of Windows, to copy into an issue.
-  Nothing is sent by itself.
+- **Help and feedback** → *Report a problem* shows a report about the phone and the last start of Windows. *Save and open GitHub* puts
+  it into a text file in the phone's `Download/PocketNT` folder, together with the whole logs of the last three starts, to attach to an
+  issue; *Share* hands the file to another app. Names of your files and web addresses are taken out, and nothing is sent by itself.
 
 ## Start and the taskbar
 

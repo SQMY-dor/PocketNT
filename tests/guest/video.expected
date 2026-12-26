@@ -1,0 +1,10 @@
+a device for video: 00000000, feature level b000
+its video interface: 00000000, its context's: 00000000
+every decoder profile can be read: yes
+asking for a video processor ends well: yes
+part of a view cleared: yes, constants from an offset: yes
+cleared red, a part blue: ff0000 0000ff
+constants from the start, from the middle: 00ff00 ffffff
+and from the start again: 00ff00
+exit code 0
+[exit 0]

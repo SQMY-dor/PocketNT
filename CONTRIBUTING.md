@@ -4,7 +4,7 @@ Thank you for helping. The most useful things right now:
 
 - **Try it on your phone** and [report](https://github.com/everettjf/PocketNT/issues/new/choose) how far it gets, above all on phones
   with an Adreno or Mali GPU.
-- **Report a program** that does not work, with the log.
+- **Report a program** that does not work. Attach the log file: *Help and feedback* → *Report a problem* saves it.
 - **Fix something** from the [known limits](docs/roadmap.md#known-limits) or the roadmap. For anything large, open an issue first, so
   that nobody works for nothing.
 
@@ -38,6 +38,10 @@ Never commit files of Windows or of other people's programs, not even for a test
 ```bash
 ./scripts/test_apps.sh
 ```
+
+For every pull request GitHub builds the app, installs Windows 11 on an ARM64 computer and runs those guest tests that need no
+phone, also as on an older processor and an older Linux. The app it built can be downloaded from the run (*PocketNT-debug*). The
+first time, a maintainer has to allow the run.
 
 A fix comes with a test where that is possible: a script in `tests/guest` with its expected output, which must not depend on
 the language of Windows. Follow the style of the code around yours. Comments say why, not what.

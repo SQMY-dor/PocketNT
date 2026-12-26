@@ -132,8 +132,11 @@
     <string name="gpu_next_start">下次启动 Windows 时生效</string>
     <string name="help_updates">检查新版本（当前 %1$s）</string>
     <string name="report_title">请先查看，再发送</string>
-    <string name="report_github">复制并打开 GitHub</string>
+    <string name="report_github">保存并打开 GitHub</string>
     <string name="report_share">分享</string>
+    <string name="report_saved">日志已保存</string>
+    <string name="report_attach">它是手机上的一个文本文件：\n\n%1$s\n\n请把它附到 GitHub 表单的最后一栏：点一下输入框，再点下方的“Paste, drop, or click to add files”。文件名和网址已经去掉；发送前您可以先打开看看。</string>
+    <string name="report_open">打开 GitHub</string>
     <string name="report_copied">报告已复制，请粘贴到表单的最后一栏。</string>
     <string name="update_title">PocketNT %1$s 已发布</string>
     <string name="update_about">您现在用的是 %1$s。下载新版本并打开即可安装，Windows 和您的文件都会保留。</string>

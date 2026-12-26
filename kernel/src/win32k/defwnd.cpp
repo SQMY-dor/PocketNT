@@ -320,8 +320,12 @@ u64 def_window_proc(Call& c, Window* w, u32 msg, u64 wp, u64 lp, bool ansi) {
             if (w->style() & WS_MINIMIZE) send_message(c, w, 0x112, 0xF120, lp);          // a tap restores
             else move_size_loop(c, w, 2, low == 0, lp);
             break;
-        case 0xF020: show_window(c, w, 6); break;                                         // SC_MINIMIZE
-        case 0xF030: show_window(c, w, 3); break;                                         // SC_MAXIMIZE
+        case 0xF020: if (!(w->style() & WS_MINIMIZE)) show_window(c, w, 6); break;        // SC_MINIMIZE
+        case 0xF030:                                                                      // SC_MAXIMIZE
+            // Nothing for a window with the style already, also a hidden one: Chrome gives its window the style
+            // and the command before it is ready to be shown and made active.
+            if (!(w->style() & WS_MAXIMIZE)) show_window(c, w, 3);
+            break;
         case 0xF060: send_message(c, w, 0x10, 0, 0); break;                               // SC_CLOSE
         case 0xF070: track_scroll_bar(c, w, 1, lo16(lp), hi16(lp)); break;
         case 0xF080: track_scroll_bar(c, w, 0, lo16(lp), hi16(lp)); break;

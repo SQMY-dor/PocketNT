@@ -19,11 +19,16 @@
 // written to the BMP file POCKETNT_SCREEN when it has changed.
 #include "host.hpp"
 
+#include "blend.hpp"
+
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/prctl.h>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -211,19 +216,52 @@ bool see_through(Window* w) { return (w->exstyle() & 0x200000) && !w->overlays; 
 void blend_window(Window* w, const Rect& r0) {
     const Rect wr = w->rect();
     Rect r = intersect(r0, Rect{wr.left, wr.top, wr.left + w->surf_w, wr.top + w->surf_h});
+    if (r.empty()) return;
     u32* out = frame_pixels();
+    const bool colorkey = (w->layered & 1) != 0;
+    const bool premul = (w->layered & 4) || see_through(w);
+    const u32 alpha = w->alpha;
     for (i32 y = r.top; y < r.bottom; ++y) {
         const u32* from = w->surf + size_t(y - wr.top) * w->surf_w - wr.left;
         u32* to = out + size_t(y) * g_to.w;
-        for (i32 x = r.left; x < r.right; ++x) {
+        i32 x = r.left;
+        if (!colorkey && !premul && alpha == 255) {
+            std::memcpy(to + x, from + x, size_t(r.right - x) * 4);
+            continue;
+        }
+#if defined(__ARM_NEON)
+        if (!colorkey && premul) {
+            // 8 pixels/iter saturating premultiplied blend with constant window alpha.
+            const uint8x8_t v_alpha = vdup_n_u8(uint8_t(alpha));
+            const uint8x8_t v_255 = vdup_n_u8(255);
+            const uint16x8_t v_128 = vdupq_n_u16(128);
+            for (; x + 8 <= r.right; x += 8) {
+                uint8x8x4_t s = vld4_u8(reinterpret_cast<const uint8_t*>(from + x));  // B, G, R, A
+                uint8x8x4_t d = vld4_u8(reinterpret_cast<const uint8_t*>(to + x));
+                uint16x8_t a16 = vmull_u8(s.val[3], v_alpha);
+                a16 = vaddq_u16(a16, v_128);
+                a16 = vaddq_u16(a16, vshrq_n_u16(a16, 8));
+                uint8x8_t inv = vsub_u8(v_255, vshrn_n_u16(a16, 8));
+                for (int c = 0; c < 3; ++c) {
+                    uint16x8_t sum = vqaddq_u16(vmull_u8(s.val[c], v_alpha), vmull_u8(d.val[c], inv));
+                    sum = vqaddq_u16(sum, v_128);
+                    sum = vqaddq_u16(sum, vshrq_n_u16(sum, 8));
+                    d.val[c] = vqshrn_n_u16(sum, 8);
+                }
+                d.val[3] = vdup_n_u8(0);
+                vst4_u8(reinterpret_cast<uint8_t*>(to + x), d);
+            }
+        }
+#endif
+        for (; x < r.right; ++x) {
             u32 s = from[x];
-            if ((w->layered & 1) && (s & 0xFFFFFF) == w->colorkey) continue;
-            if ((w->layered & 4) || see_through(w)) {  // premultiplied, with a constant on top
-                u32 a = (s >> 24) * w->alpha / 255, d = to[x];
-                auto ch = [&](int sh) { return std::min<u32>(255, (s >> sh & 0xFF) * w->alpha / 255 + (d >> sh & 0xFF) * (255 - a) / 255) << sh; };
+            if (colorkey && (s & 0xFFFFFF) == w->colorkey) continue;
+            if (premul) {  // premultiplied, with a constant on top
+                u32 a = (s >> 24) * alpha / 255, d = to[x];
+                auto ch = [&](int sh) { return std::min<u32>(255, (s >> sh & 0xFF) * alpha / 255 + (d >> sh & 0xFF) * (255 - a) / 255) << sh; };
                 to[x] = ch(16) | ch(8) | ch(0);
             } else {
-                to[x] = w->alpha == 255 ? s : mix(s, to[x], w->alpha);
+                to[x] = alpha == 255 ? s : mix(s, to[x], alpha);
             }
         }
     }
@@ -236,16 +274,8 @@ void lay_over(Window* w, const Rect& r0) {
     const Rect at = w->client();
     if (w->over)
         for (i32 y = r.top; y < std::min(r.bottom, at.top + w->over_h); ++y) {
-            const u32* from = w->over + size_t(y - at.top) * w->over_w - at.left;
-            u32* to = frame_pixels() + size_t(y) * g_to.w;
-            for (i32 x = r.left; x < std::min(r.right, at.left + w->over_w); ++x) {
-                u32 s = from[x], a = s >> 24;
-                if (a == 255) to[x] = s;
-                else if (s) {
-                    u32 d = to[x], k = 256 - a - (a >> 7);
-                    to[x] = s + (((d & 0xFF00FF) * k >> 8 & 0xFF00FF) | ((d >> 8 & 0xFF00FF) * k & 0xFF00FF00));
-                }
-            }
+            const u32* from = w->over + size_t(y - at.top) * w->over_w + (r.left - at.left);
+            over_row(frame_pixels() + size_t(y) * g_to.w + r.left, from, std::min(r.right, at.left + w->over_w) - r.left);
         }
     std::vector<Window*> kids;
     for (Window* k = w->first_child(); k; k = k->next()) kids.push_back(k);
@@ -567,6 +597,12 @@ bool signalled(const char16_t* event) {
     return cell && cell->state;
 }
 
+i64 now_us() {
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return i64{t.tv_sec} * 1000000 + t.tv_nsec / 1000;
+}
+
 [[noreturn]] void compose_loop(bool write_file) {
     const char* path = write_file ? std::getenv("POCKETNT_SCREEN") : nullptr;
     auto* h = reinterpret_cast<FrameHeader*>(g_frame);
@@ -584,6 +620,7 @@ bool signalled(const char16_t* event) {
         ev = &display().ev;
     }
     for (;;) {
+        const i64 began = now_us();
         u32 seen = ev->seq.load();
         Rect dirty;
         std::vector<std::string> lines;
@@ -716,8 +753,8 @@ bool signalled(const char16_t* event) {
         } else if (display().theme == 2 && (loader < 0 || kill(loader, 0) != 0)) {
             display().theme = 3;
         }
-        // At most about 120 frames a second.
-        if (!dirty.empty()) ::usleep(6000);
+        // At most about 120 frames a second. What composing took is part of the time, but programs always get a moment to draw.
+        if (!dirty.empty()) ::usleep(static_cast<useconds_t>(std::clamp<i64>(8000 - (now_us() - began), 1000, 8000)));
         ev->wait(seen, display().theme == 2 || display().services == 2 || logon > 0 ? 10 : unwritten && path ? 50 : asleep ? 1000 : 250);
     }
 }

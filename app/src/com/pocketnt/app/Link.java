@@ -285,13 +285,15 @@ final class Link {
 
     /** Copies a part of the shared frame into the bitmap. The view draws under the same lock. */
     private void copy(int x, int y, int w, int h) {
-        if (shared == null || w <= 0 || h <= 0) return;
-        if (row.length < w * h) row = new int[w * h];
+        if (shared == null || frame == null || w <= 0 || h <= 0) return;
+        // Not copyPixelsFromBuffer: Windows has blue in the lowest byte, a bitmap red, and setPixels swaps them. The highest
+        // byte may be anything, since the bitmap has no alpha.
+        int needed = w * h;
+        if (row.length < needed) row = new int[needed];
         for (int j = 0; j < h; j++) {
             shared.position((y + j) * stride + x);
             shared.get(row, j * w, w);
         }
-        for (int i = 0; i < w * h; i++) row[i] |= 0xFF000000;
         synchronized (frame) {
             frame.setPixels(row, 0, w, x, y, w, h);
         }

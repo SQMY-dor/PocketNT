@@ -437,10 +437,38 @@ NTSYS(NtQueryOpenSubKeys) {
 NTSYS(NtNotifyChangeKey) { return 0x103; }           // STATUS_PENDING
 NTSYS(NtNotifyChangeMultipleKeys) { return 0x103; }
 
-NTSYS(NtLoadKey) { return st::ACCESS_DENIED; }
-NTSYS(NtLoadKey2) { return st::ACCESS_DENIED; }
-NTSYS(NtLoadKeyEx) { return st::ACCESS_DENIED; }
-NTSYS(NtUnloadKey) { return st::ACCESS_DENIED; }
-NTSYS(NtUnloadKey2) { return st::ACCESS_DENIED; }
+// No hive can be loaded, but the person's own registry is there from the start, as after a logon. The profile service asks
+// for it when a program loads the user's profile, and makes a temporary profile where it cannot have it.
+static NTSTATUS load_key(u64 target, u64 source, u32 flags, u32 access, u64 handle_out) {
+    std::u16string path, file;
+    NTSTATUS s = object_path(target, path);
+    if (!nt_success(s)) return s;
+    if (source) object_path(source, file);
+    RegistryLock lk;
+    std::shared_ptr<RegNode> n;
+    const bool own = nt_success(reg_open(path, false, n)) && n && reg_is_users(*n);
+    PN_INFO("[registry] load %s at %s: %s", narrow(file).c_str(), narrow(path).c_str(), own ? "there already" : "denied");
+    if (!own) return st::ACCESS_DENIED;
+    constexpr u32 REG_LOAD_HIVE_OPEN_HANDLE = 0x800;
+    if ((flags & REG_LOAD_HIVE_OPEN_HANDLE) && handle_out) *gp<u64>(handle_out) = open_handle(n, access, attributes_of(target));
+    return st::SUCCESS;
+}
+
+// The person stays logged on, so their registry stays.
+static NTSTATUS unload_key(u64 target) {
+    std::u16string path;
+    NTSTATUS s = object_path(target, path);
+    if (!nt_success(s)) return s;
+    RegistryLock lk;
+    std::shared_ptr<RegNode> n;
+    return nt_success(reg_open(path, false, n)) && n && reg_is_users(*n) ? st::SUCCESS : st::ACCESS_DENIED;
+}
+
+NTSYS(NtLoadKey) { return load_key(c.arg(0), c.arg(1), 0, 0, 0); }
+NTSYS(NtLoadKey2) { return load_key(c.arg(0), c.arg(1), c.arg32(2), 0, 0); }
+NTSYS(NtLoadKeyEx) { return load_key(c.arg(0), c.arg(1), c.arg32(2), c.arg32(5), c.arg(6)); }
+NTSYS(NtLoadKey3) { return load_key(c.arg(0), c.arg(1), c.arg32(2), c.arg32(5), c.arg(6)); }
+NTSYS(NtUnloadKey) { return unload_key(c.arg(0)); }
+NTSYS(NtUnloadKey2) { return unload_key(c.arg(0)); }
 
 }  // namespace pn

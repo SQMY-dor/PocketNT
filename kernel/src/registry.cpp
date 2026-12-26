@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <map>
 #include <set>
 
 #include "boot.hpp"
@@ -289,8 +291,11 @@ void journal(u32 op, const RegNode& n, const std::u16string& name, u32 type, con
     SharedRegistry& sh = shared();
     sh.lock.lock();
     if (sh.end != g_seen) replay();
-    if (write(g_journal, rec.data(), rec.size()) != static_cast<ssize_t>(rec.size()))
-        logf("[registry] journal write failed");
+    if (write(g_journal, rec.data(), rec.size()) != static_cast<ssize_t>(rec.size())) {
+        // The storage is full. Half a record would hide everything that comes after it.
+        logf("[registry] a change is not kept: %s", strerror(errno));
+        if (ftruncate(g_journal, static_cast<off_t>(sh.end.load())) != 0) logf("[registry] and the journal has half of it");
+    }
     g_seen = static_cast<u64>(lseek(g_journal, 0, SEEK_END));
     sh.end = g_seen;
     sh.lock.unlock();
@@ -354,6 +359,75 @@ void replay() {
     }
     g_replaying = false;
     if (applied > 1000) PN_INFO("[registry] replayed %zu journal records", applied);
+}
+
+// The size of the record at `at`, or 0 if there is none.
+size_t record_size(const std::vector<u8>& in, size_t at) {
+    auto num = [&](size_t i) { return u64{rd<u32>(in.data(), static_cast<u32>(i))}; };
+    if (at + 20 > in.size()) return 0;
+    const u64 op = num(at) & ~u64{kVolatile};
+    if (op < kCreateKey || op > kCompacted) return 0;
+    size_t p = at + 8;
+    for (int i = 0; i < 2; ++i) {
+        if (p + 4 > in.size()) return 0;
+        const u64 n = num(p);
+        if (n & 1 || n > 0x20000 || p + 4 + n > in.size()) return 0;
+        // Every path begins with \REGISTRY.
+        static constexpr char16_t kRoot[] = u"\\REGISTRY";
+        if (!i && op != kCompacted) {
+            char16_t is[9];
+            if (n < sizeof is) return 0;
+            std::memcpy(is, &in[p + 4], sizeof is);
+            for (int k = 0; k < 9; ++k)
+                if ((is[k] >= u'a' && is[k] <= u'z' ? is[k] - 32 : is[k]) != kRoot[k]) return 0;
+        }
+        p += 4 + n;
+    }
+    if (p + 4 > in.size() || p + 4 + num(p) > in.size()) return 0;
+    return p + 4 + num(p) - at;
+}
+
+// Takes out what is not a record: before 0.1.5 half a one stayed there when the storage was full, and nothing after it
+// was read again. For the first process of a session, before there are others.
+void mend_journal(const std::string& path) {
+    struct stat sb;
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    std::vector<u8> in, out;
+    if (fstat(fd, &sb) == 0) in.resize(static_cast<size_t>(sb.st_size));
+    size_t got = 0;
+    for (ssize_t r; got < in.size() && (r = pread(fd, &in[got], in.size() - got, static_cast<off_t>(got))) > 0;) got += static_cast<size_t>(r);
+    ::close(fd);
+    if (got != in.size()) return;
+    size_t at = 0, lost = 0;
+    while (at < in.size()) {
+        if (const size_t n = record_size(in, at)) {
+            // Half a record takes the beginning of the next ones for its data. They are found inside it.
+            size_t next = at + n;
+            if (next < in.size() && !record_size(in, next)) {
+                size_t inner = at + 20;
+                while (inner < next && !record_size(in, inner)) ++inner;
+                if (inner < next) {
+                    lost += inner - at;
+                    at = inner;
+                    continue;
+                }
+            }
+            out.insert(out.end(), in.begin() + static_cast<long>(at), in.begin() + static_cast<long>(next));
+            at = next;
+        } else {
+            ++at, ++lost;
+        }
+    }
+    if (!lost) return;
+    const std::string temp = path + ".new";
+    fd = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    size_t put = 0;
+    for (ssize_t w; fd >= 0 && put < out.size() && (w = write(fd, &out[put], out.size() - put)) > 0;) put += static_cast<size_t>(w);
+    const bool ok = fd >= 0 && put == out.size() && fsync(fd) == 0;
+    if (fd >= 0) ::close(fd);
+    if (ok && rename(temp.c_str(), path.c_str()) == 0) logf("[registry] the journal was damaged: %zu of %zu bytes are left out", lost, in.size());
+    else unlink(temp.c_str());
 }
 
 // Leaves out what later records make pointless: values that are set again, what is below keys that are deleted
@@ -570,7 +644,7 @@ static void fix_service(RegNode& n) {
     if (!start || start->data.size() < 4) return;
     // The kernel does the work of these drivers itself; the service manager cannot see them run.
     static const std::unordered_set<std::u16string> built_in = {u"NSI", u"AFD", u"TDX", u"TCPIP", u"NETBT", u"NETBIOS", u"BFE",
-                                                                u"MUP", u"RDBSS", u"NSIPROXY", u"NPFS", u"KSECDD", u"CNG",
+                                                                u"MUP", u"RDBSS", u"NSIPROXY", u"NPFS", u"KSECDD", u"CNG", u"HTTP",
                                                                 u"SYSTEMEVENTSBROKER"};  // disabled below; the task scheduler does without
     for (auto& v : n.values) {
         if (upcase(v.name) != u"DEPENDONSERVICE") continue;
@@ -861,7 +935,79 @@ NTSTATUS reg_delete_value(RegNode& n, const std::u16string& name) {
     return 0xC0000034;
 }
 
+namespace {
+
+std::u16string g_user_sid;
+constexpr const char16_t* kUserFolder = u"C:\\Users\\user";
+
+// Copies what is missing in a folder from another one. Nothing there is replaced.
+void copy_missing(const std::filesystem::path& from, const std::filesystem::path& to, bool top) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    std::map<std::u16string, fs::path> have;
+    for (fs::directory_iterator i(to, ec), end; !ec && i != end; i.increment(ec)) have[upcase(widen(i->path().filename().string()))] = i->path();
+    ec.clear();
+    for (fs::directory_iterator i(from, ec), end; !ec && i != end; i.increment(ec)) {
+        const std::string name = i->path().filename().string();
+        const std::u16string up = upcase(widen(name));
+        if (top && up.starts_with(u"NTUSER")) continue;
+        std::error_code e;
+        const fs::file_status kind = i->symlink_status(e);
+        const auto old = have.find(up);
+        const fs::path target = old == have.end() ? to / name : old->second;
+        if (fs::is_directory(kind)) {
+            if (old == have.end()) fs::create_directory(target, e);
+            if (fs::is_directory(target, e)) copy_missing(i->path(), target, false);
+        } else if (fs::is_regular_file(kind) && old == have.end()) {
+            if (!fs::copy_file(i->path(), target, e) || e) fs::remove(target, e);
+            else fs::last_write_time(target, fs::last_write_time(i->path(), e), e);
+        }
+    }
+}
+
+// Versions up to 0.1.6 could not tell the profile service that the person's registry is loaded. It then made a temporary
+// profile each time a program loaded the profile, and left it registered as the person's. Programs have kept their settings
+// there since, and Windows the keys it encrypts passwords with: they go to the person's folder, and that is registered again.
+void leave_temporary_profile(const std::string& root) {
+    RegNode* n = nullptr;
+    const auto parts = split(u"\\REGISTRY\\MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\" + g_user_sid);
+    if (!nt_success(walk(parts, parts.size(), false, n))) return;
+    const RegValue* v = reg_value(*n, u"ProfileImagePath");
+    std::u16string path;
+    for (size_t i = 0; v && i + 1 < v->data.size() && (v->data[i] | v->data[i + 1]); i += 2)
+        path += static_cast<char16_t>(v->data[i] | v->data[i + 1] << 8);
+    if (upcase(path) == upcase(kUserFolder)) return;
+    PN_INFO("[registry] the profile was %s", narrow(path).c_str());
+
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    std::vector<std::pair<fs::file_time_type, fs::path>> temporary;  // the newest first, and before them the one in use
+    for (fs::directory_iterator i(root + "/Users", ec), end; !ec && i != end; i.increment(ec)) {
+        const std::u16string name = upcase(widen(i->path().filename().string()));
+        std::error_code e;
+        if ((name != u"TEMP" && !name.starts_with(u"TEMP.")) || !fs::exists(i->path() / "NTUSER.DAT", e)) continue;
+        const bool in_use = upcase(path).ends_with(u"\\" + name);
+        temporary.emplace_back(in_use ? fs::file_time_type::max() : i->last_write_time(e), i->path());
+    }
+    std::sort(temporary.begin(), temporary.end(), [](auto& a, auto& b) { return a.first > b.first; });
+    for (auto& t : temporary) copy_missing(t.second, root + "/Users/user", true);
+
+    const std::u16string folder = std::u16string(kUserFolder) + u'\0';
+    reg_set_value(*n, u"ProfileImagePath", reg::REG_EXPAND_SZ, reinterpret_cast<const u8*>(folder.data()), folder.size() * 2);
+    const u32 state = 0;
+    reg_set_value(*n, u"State", reg::REG_DWORD, reinterpret_cast<const u8*>(&state), sizeof state);
+}
+
+}  // namespace
+
+bool reg_is_users(const RegNode& n) {
+    if (!n.parent || !n.parent->parent || n.parent->parent->parent || upcase(n.parent->name) != u"USER") return false;
+    const std::u16string name = upcase(n.name), own = upcase(g_user_sid);
+    return name == own || name == own + u"_CLASSES";
+}
+
 void registry_init(const std::string& root, const std::u16string& user_sid) {
+    g_user_sid = user_sid;
     std::lock_guard lk(registry_mutex());
     g_root = make_node(u"REGISTRY", false);
     RegNode& machine = ensure(*g_root, u"MACHINE", false);
@@ -898,8 +1044,8 @@ void registry_init(const std::string& root, const std::u16string& user_sid) {
     // found through it.
     RegNode* pl = &machine;
     for (const char16_t* k : {u"SOFTWARE", u"Microsoft", u"Windows NT", u"CurrentVersion", u"ProfileList"}) pl = &ensure(*pl, k, false);
-    RegNode& prof = ensure(*pl, user_sid, true);
-    set_sz(prof, u"ProfileImagePath", u"C:\\Users\\user", reg::REG_EXPAND_SZ);
+    RegNode& prof = ensure(*pl, user_sid, false);
+    set_sz(prof, u"ProfileImagePath", kUserFolder, reg::REG_EXPAND_SZ);
     set_dword(prof, u"Flags", 0);
     set_dword(prof, u"State", 0);
 
@@ -999,6 +1145,10 @@ void registry_init(const std::string& root, const std::u16string& user_sid) {
     set_dword(*edge, u"BackgroundModeEnabled", 0);
     set_dword(*edge, u"StartupBoostEnabled", 0);
     set_sz(ensure(ensure(*edge, u"WebView2", false), u"AdditionalBrowserArguments", false), u"*", u"--disable-features=RendererAppContainer");
+    RegNode* chrome = &machine;
+    for (const char16_t* k : {u"SOFTWARE", u"Policies", u"Google", u"Chrome"}) chrome = &ensure(*chrome, k, false);
+    set_dword(*chrome, u"RendererAppContainerEnabled", 0);
+    set_dword(*chrome, u"BackgroundModeEnabled", 0);
 
     // What Windows writes here as it starts. Installers read it to choose their files, letter by letter.
     RegNode* vars = system.get();
@@ -1029,7 +1179,10 @@ void registry_init(const std::string& root, const std::u16string& user_sid) {
     SharedRegistry& sh = shared();
     sh.lock.lock();
     const bool first = sh.session_start == ~0ull;
-    if (first) compact_journal(jpath);
+    if (first) {
+        mend_journal(jpath);
+        compact_journal(jpath);
+    }
     g_journal = ::open(jpath.c_str(), O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
     if (g_journal < 0) {
         PN_INFO("[registry] changes will not be kept: cannot open %s", jpath.c_str());
@@ -1039,6 +1192,7 @@ void registry_init(const std::string& root, const std::u16string& user_sid) {
     if (first) sh.session_start = sh.end = static_cast<u64>(lseek(g_journal, 0, SEEK_END));
     replay();
     sh.lock.unlock();
+    if (first) leave_temporary_profile(root);
 }
 
 u32 installed_build() {

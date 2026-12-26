@@ -105,6 +105,7 @@ NTSYS(NtUserCreateDesktopEx) { return make_place(last_name(c.arg(0)), false); }
 NTSYS(NtUserOpenWindowStation) { return kWinStaHandle; }
 NTSYS(NtUserCloseWindowStation) { return close_place(c.arg(0), true); }
 NTSYS(NtUserOpenDesktop) { return kDesktopHandle; }
+NTSYS(NtUserOpenInputDesktop) { return kDesktopHandle; }  // the one the person sees
 NTSYS(NtUserCloseDesktop) { return close_place(c.arg(0), false); }
 // Windows shows a ghost in place of one that no longer answers. There are none here.
 NTSYS(NtUserHungWindowFromGhostWindow) { return 0; }
@@ -491,7 +492,12 @@ NTSYS(NtUserEnableWindow) {
     return was_disabled;
 }
 
-// WINDOWPLACEMENT {length, flags, showCmd, ptMinPosition, ptMaxPosition, rcNormalPosition@0x1c}
+// WINDOWPLACEMENT {length, flags, showCmd, ptMinPosition, ptMaxPosition, rcNormalPosition@0x1c}. A top-level window's place
+// is counted from the work area there, not from the screen, unless it is a tool window.
+static Rect from_work_area(Window* w, const Rect& r, i32 sign) {
+    if (w->child() || (w->exstyle() & 0x80 /*WS_EX_TOOLWINDOW*/)) return r;
+    return offset(r, sign * work_area().left, sign * work_area().top);
+}
 NTSYS(NtUserGetWindowPlacement) {
     Window* w = window(c.arg(0));
     u64 p = c.arg(1);
@@ -502,14 +508,14 @@ NTSYS(NtUserGetWindowPlacement) {
     Rect r = w->rect();
     if (w->child() && w->parent()) r = offset(r, -w->parent()->client().left, -w->parent()->client().top);
     if ((w->style() & (WS_MINIMIZE | WS_MAXIMIZE)) && w->have_normal) r = w->normal;
-    *gp<Rect>(p + 0x1c) = r;
+    *gp<Rect>(p + 0x1c) = from_work_area(w, r, -1);
     return 1;
 }
 NTSYS(NtUserSetWindowPlacement) {
     Window* w = window(c.arg(0));
     u64 p = c.arg(1);
     if (!w || !p) return 0;
-    Rect r = *gp<Rect>(p + 0x1c);
+    Rect r = from_work_area(w, *gp<Rect>(p + 0x1c), 1);
     u32 cmd = *gp<u32>(p + 8);
     if (!w->child()) {  // somewhere it can be seen
         i32 dx = std::max(std::min(r.left, screen_w() - 60), 60 - r.width()) - r.left;

@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <unistd.h>
 
@@ -11,6 +13,7 @@
 #include "vm.hpp"
 
 #include <cstdlib>
+#include <chrono>
 #include <cstring>
 #include <string>
 #include <unordered_map>
@@ -83,6 +86,52 @@ void log_recent_syscalls(u32 count) {
     }
 }
 
+// Who issued a system call: the return addresses along the guest's frame pointers, PAC bits stripped.
+static std::string callers(Call& c) {
+    u64 mask = AddressSpace::get().limit() - 1;
+    u64 fp = c.uc->uc_mcontext.regs[29];
+    char b[24];
+    std::snprintf(b, sizeof(b), " %llx", (unsigned long long)(c.uc->uc_mcontext.regs[30] & mask));
+    std::string bt = b;
+    for (int k = 0; k < 16 && fp && AddressSpace::get().readable(fp, 16); ++k) {
+        std::snprintf(b, sizeof(b), " %llx", (unsigned long long)(*gp<u64>(fp + 8) & mask));
+        bt += b;
+        fp = *gp<u64>(fp);
+    }
+    return bt;
+}
+
+// POCKETNT_COUNT=10 logs every that many seconds which services this process called most, and for how long.
+static void count_call(u32 ssn, u64 ns) {
+    struct Count { std::atomic<u32> calls; std::atomic<u64> ns; };
+    static auto* all = new Count[0x10000]();
+    static const u64 every = [] {
+        const u64 s = std::strtoull(std::getenv("POCKETNT_COUNT"), nullptr, 10);
+        return (s ? s : 10) * 1000000000ull;
+    }();
+    static std::atomic<u64> since{0};
+    auto& n = all[ssn & 0xFFFF];
+    n.calls.fetch_add(1, std::memory_order_relaxed);
+    n.ns.fetch_add(ns, std::memory_order_relaxed);
+    const u64 now = std::chrono::steady_clock::now().time_since_epoch().count();
+    u64 from = since.load();
+    if (!from) since.compare_exchange_strong(from, now);
+    if (!from || now - from < every || !since.compare_exchange_strong(from, now)) return;
+    std::vector<std::array<u64, 3>> top;
+    u64 calls = 0;
+    for (u32 i = 0; i < 0x10000; ++i)
+        if (u32 k = all[i].calls.exchange(0)) top.push_back({k, all[i].ns.exchange(0), i}), calls += k;
+    std::sort(top.rbegin(), top.rend());
+    const double s = (now - from) / 1e9;
+    std::string line;
+    char b[96];
+    for (size_t i = 0; i < top.size() && i < 16; ++i) {
+        std::snprintf(b, sizeof(b), " %s %.0f/s %.1f us,", syscall_name(u32(top[i][2])), top[i][0] / s, top[i][1] / 1e3 / top[i][0]);
+        line += b;
+    }
+    logf("[count] %.0f calls a second:%s", calls / s, line.c_str());
+}
+
 void dispatch_syscall(u32 ssn, Call& c) {
     const Slot& s = g_table[ssn & 0xFFFF];
     u64 r;
@@ -113,7 +162,23 @@ void dispatch_syscall(u32 ssn, Call& c) {
             recent = &g_recent[g_recent_at.fetch_add(1) % kRecent];
             *recent = {ssn, static_cast<u32>(c.th ? c.th->tid : 0), 0x103, {c.x(0), c.x(1), c.x(2), c.x(3)}};
         }
+        // POCKETNT_SLOW=300 logs the services that take that many milliseconds, and who called them.
+        static const u64 slow = std::getenv("POCKETNT_SLOW") ? std::strtoull(std::getenv("POCKETNT_SLOW"), nullptr, 10) : 0;
+        static const bool count = std::getenv("POCKETNT_COUNT") != nullptr;
+        u64 args[4]{};
+        std::chrono::steady_clock::time_point began;
+        if (slow || count) {
+            for (int i = 0; i < 4; ++i) args[i] = c.x(i);
+            began = std::chrono::steady_clock::now();
+        }
         r = s.fn(c);
+        if (count) count_call(ssn, (std::chrono::steady_clock::now() - began).count());
+        if (slow) {
+            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
+            if (u64(ms) >= slow)
+                logf("[slow] %llu: %s(%llx, %llx, %llx, %llx) took %lld ms -> %x from%s", (unsigned long long)(c.th ? c.th->tid : 0), s.name, (unsigned long long)args[0],
+                     (unsigned long long)args[1], (unsigned long long)args[2], (unsigned long long)args[3], static_cast<long long>(ms), static_cast<u32>(r), callers(c).c_str());
+        }
         if (user && win32k::watched_pixel_changed()) {
             logf("[watch] %s(%llx, %llx, %llx, %llx, %llx) by %llu", s.name, (unsigned long long)c.x(0), (unsigned long long)c.x(1),
                  (unsigned long long)c.x(2), (unsigned long long)c.x(3), (unsigned long long)c.x(4), (unsigned long long)c.th->tid);
@@ -123,17 +188,7 @@ void dispatch_syscall(u32 ssn, Call& c) {
         if (static_cast<NTSTATUS>(r) == st::ACCESS_DENIED && !(ssn & 0x1000)) PN_INFO("[syscall] %s: access denied", s.name);
         if (g_verbose >= 2 && !c.replaced) logf("    -> %08llx", (unsigned long long)r);
         if (g_verbose >= 3 && !(ssn & 0x1000) && !nt_success(static_cast<NTSTATUS>(r))) {
-            // Guest frame-pointer chain, PAC bits stripped, to find who issued a failing call.
-            u64 mask = AddressSpace::get().limit() - 1;
-            u64 fp = c.uc->uc_mcontext.regs[29];
-            std::string bt;
-            for (int k = 0; k < 10 && fp && AddressSpace::get().readable(fp, 16); ++k) {
-                char b[24];
-                std::snprintf(b, sizeof(b), " %llx", (unsigned long long)(*gp<u64>(fp + 8) & mask));
-                bt += b;
-                fp = *gp<u64>(fp);
-            }
-            logf("    from lr=%llx%s", (unsigned long long)(c.uc->uc_mcontext.regs[30] & mask), bt.c_str());
+            logf("    from%s", callers(c).c_str());
         }
     } else {
         PN_INFO("[syscall] %s (0x%x) is not implemented (%llx, %llx, %llx, %llx)", s.name ? s.name : "unknown service",

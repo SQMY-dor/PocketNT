@@ -30,6 +30,7 @@ struct ImageInfo {
     u32 file_size = 0;
     bool contains_code = false;
     u32 reloc_rva = 0, reloc_size = 0;
+    u32 functions_rva = 0, functions_size = 0;  // the exception directory
     struct Sec {
         char name[9];
         u32 va, vsize, raw_off, raw_size, chars;

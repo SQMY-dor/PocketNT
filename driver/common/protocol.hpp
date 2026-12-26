@@ -64,7 +64,7 @@ enum class Op : u32 {
     ImageUpload, ImageReadback, CopyBuffer, CopyImage, Resolve, GenerateMips,
     VertexBuffers, IndexBuffer, Topology, Layout, Shader, Constants, Textures, Samplers, Targets, ComputeUavs, Viewports, Scissors, Blend,
     DepthState, Raster, StreamTargets,
-    ClearTarget, ClearDepth, ClearUav, Draw, DrawIndexed, DrawIndirect, Dispatch, DispatchIndirect, DrawAuto, BeginQuery, EndQuery, Predicate,
+    ClearTarget, ClearDepth, ClearUav, ClearRects, Draw, DrawIndexed, DrawIndirect, Dispatch, DispatchIndirect, DrawAuto, BeginQuery, EndQuery, Predicate,
     CreateQuery, DestroyQuery, CopyCount,
 };
 
@@ -114,7 +114,7 @@ struct CopyImageCmd : Command { u32 to, to_mip, to_layer, x, y, z, from, from_mi
 struct VertexBuffer { u32 buffer, stride, offset; };
 struct VertexBuffersCmd : Command { u32 start, count; /* VertexBuffer, padded */ };
 struct IndexBufferCmd : Command { u32 buffer, format, offset, pad; };
-struct BindCmd : Command { u32 stage, start, count, pad; /* numbers, padded */ };
+struct BindCmd : Command { u32 stage, start, count, parts; /* numbers, padded; with parts, for each the first byte of a constant buffer */ };
 struct TargetsCmd : Command { u32 target[8], depth, uav_start, uav_count, pad; u32 uav[64], counts[64]; };
 struct UavsCmd : Command { u32 start, count; u32 uav[64], counts[64]; };
 struct ViewportsCmd : Command { u32 count, pad; float v[16][6]; };
@@ -122,6 +122,7 @@ struct ScissorsCmd : Command { u32 count, pad; int32_t r[16][4]; };
 struct BlendStateCmd : Command { u32 id, mask; float factor[4]; };
 struct StreamTargetsCmd : Command { u32 buffer[4], offset[4]; Place counter[4]; };
 struct ClearCmd : Command { u32 view, flags; union { float f[4]; u32 u[4]; }; };  // flags: Depth 1 and stencil 2; UAVs: 1 as numbers
+struct ClearRectsCmd : Command { ClearCmd all; u32 count, pad; /* left, top, right, bottom of each */ };
 struct DrawCmd : Command { u32 count, instances, start; int32_t base; u32 first_instance, pad; };
 struct IndirectCmd : Command { u32 buffer, offset, indexed, pad; };
 struct DispatchCmd : Command { u32 x, y, z, pad; };

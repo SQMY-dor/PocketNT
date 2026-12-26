@@ -3,10 +3,12 @@
 #include "boot.hpp"
 #include "console.hpp"
 #include "registry.hpp"
+#include "oldcpu.hpp"
 #include "spawn.hpp"
 
 #include <asm/hwcap.h>
 #include <filesystem>
+#include <asm/hwcap.h>
 #include <fcntl.h>
 #include <sys/auxv.h>
 #include <sys/mman.h>
@@ -120,12 +122,11 @@ static void setup_kusd() {
     *reinterpret_cast<u16*>(k + kusd::NativeProcessorArchitecture) = 12;  // PROCESSOR_ARCHITECTURE_ARM64
     *reinterpret_cast<u32*>(k + kusd::NtMajorVersion) = 10;
     *reinterpret_cast<u32*>(k + kusd::NtMinorVersion) = 0;
-    // PF_* feature flags: baseline ARM64 features plus optional ISA features probed from Linux AT_HWCAP.
-    // Accurate probing matters on Qualcomm Oryon (SM8750 / ARMv8.7-A, has LSE2/DP/JSCVT/LRCPC, no SVE)
-    // as well as older ARMv8.0-8.2 SoCs.
+    // PF_* feature flags: baseline ARM64 features plus optional ISA features probed from Linux AT_HWCAP
+    // (masked by processor_features() when POCKETNT_OLD_CPU=1). Accurate probing matters on Qualcomm Oryon
+    // (SM8750 / ARMv8.7-A, has LSE2/DP/JSCVT/LRCPC, no SVE) as well as older ARMv8.0-8.2 SoCs.
     for (int f : {2, 12, 18, 19, 23, 24, 25, 26, 27, 29}) k[kusd::ProcessorFeatures + f] = 1;
-    const unsigned long has = getauxval(AT_HWCAP);
-    const unsigned long crypto = HWCAP_AES | HWCAP_PMULL | HWCAP_SHA1 | HWCAP_SHA2;
+    const unsigned long has = processor_features(), crypto = HWCAP_AES | HWCAP_PMULL | HWCAP_SHA1 | HWCAP_SHA2;
 #ifndef HWCAP_USCAT
     constexpr unsigned long HWCAP_USCAT = 1UL << 25;
 #endif
@@ -149,7 +150,8 @@ static void setup_kusd() {
     const u64 phys_pages = static_cast<u64>(sysconf(_SC_PHYS_PAGES)) * (sysconf(_SC_PAGESIZE) / 4096);
     *reinterpret_cast<u32*>(k + kusd::NumberOfPhysicalPages) = static_cast<u32>(phys_pages);
     *reinterpret_cast<u64*>(k + kusd::FullNumberOfPhysicalPages) = phys_pages;
-    // Programs query QPC thousands of times a second: let ntdll read cntvct_el0 directly when cntfrq_el0 is known.
+    // Programs ask for the performance counter thousands of times a second: ntdll reads the processor's own, without a
+    // system call, where this says so. QpcBias stays 0.
     *reinterpret_cast<u64*>(k + kusd::QpcFrequency) = performance_frequency();
     k[kusd::QpcShift] = 0;
     k[kusd::QpcBypassEnabled] = counter_frequency() != 0;

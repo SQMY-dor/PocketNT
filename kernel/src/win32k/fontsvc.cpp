@@ -295,7 +295,11 @@ NTSYS(NtGdiGetOutlineTextMetricsInternalW) {
 
 // NtGdiGetGlyphOutline(hdc, char, format, GLYPHMETRICS*, size, buffer, MAT2*, ignoreRotation)
 NTSYS(NtGdiGetGlyphOutline) {
-    auto f = font_of(c);
+    auto d = dc_get(c.arg(0));
+    if (!d) return 0xFFFFFFFF;
+    float kx, ky;
+    world_scale(*d, kx, ky);
+    auto f = dc_font(*d, ky);  // in the device's units
     if (!f) return 0xFFFFFFFF;
     u32 ch = c.arg32(1), fmt = c.arg32(2);
     const Glyph& g = fmt & 0x80 ? f->glyph_by_id(static_cast<u16>(ch)) : f->glyph(ch);

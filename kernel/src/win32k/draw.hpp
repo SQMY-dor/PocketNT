@@ -84,7 +84,9 @@ std::shared_ptr<Bitmap> dib_decode(u64 info, u64 bits, u32 usage, i32 rows = -1)
 i32 draw_text(Dc& d, FontInstance& f, i32 x, i32 baseline, const char16_t* s, size_t n, u32 pixel,
               const i32* dx = nullptr, bool glyphs = false,
               const i32* dy = nullptr);
-std::shared_ptr<FontInstance> dc_font(Dc& d);
+// The world transform's scale: 1, 1 with a rotation or a mirror, which are not drawn.
+void world_scale(const Dc& d, float& x, float& y);
+std::shared_ptr<FontInstance> dc_font(Dc& d, float scale = 1);
 i32 text_width(FontInstance& f, const char16_t* s, size_t n, bool glyphs = false);
 
 // A painter draws on the surface of a window's top-level window, in screen coordinates,

@@ -64,6 +64,22 @@ The GPU of more phones.
 - One phone stands in for the others in a test of its own; what their drivers do shows only on them.
 - Where a GPU draws something wrong, the user can do without it.
 
+## 0.1.5 (done)
+
+- Processors of ARMv8.0: the kernel does the work of the atomic instructions they lack.
+- Full storage no longer damages the registry.
+- What users wrote: Chrome and video, Direct3D 11.1, text in Qt programs, gestures with three and four fingers, better reports.
+
+## 0.1.6 (done)
+
+- The log is a file that users attach to an issue. It has the last three starts of Windows.
+- GitHub runs the guest tests for every pull request.
+
+## 0.1.7 (done)
+
+- Windows keeps the user's own folder when a program loads the profile, and gets it back where it had lost it.
+- Transparent windows are put together faster.
+
 What comes next is decided by what users report. Fixes go into small versions of their own.
 
 ## All along: more phones

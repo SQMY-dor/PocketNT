@@ -383,7 +383,11 @@ NTSYS(NtWaitForSingleObject) {
     auto o = wait_object(c.arg(0), s);
     if (!o) return s;
     std::vector<std::shared_ptr<Object>> v{o};
-    return wait_objects(c, v, false, c.flag(1), c.arg(2));
+    s = wait_objects(c, v, false, c.flag(1), c.arg(2));
+    // 16 is the most frames that a device can have under way (IDXGIDevice1::SetMaximumFrameLatency).
+    if (s == st::SUCCESS && c.th && o->type == ObjType::Semaphore && static_cast<Semaphore*>(o.get())->max == 16)
+        c.th->frame_slot = std::static_pointer_cast<Semaphore>(o);
+    return s;
 }
 
 NTSYS(NtWaitForMultipleObjects) {

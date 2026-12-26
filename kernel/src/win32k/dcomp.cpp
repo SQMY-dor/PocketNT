@@ -25,6 +25,7 @@
 #include "../log.hpp"
 #include "../syscall.hpp"
 #include "../vm.hpp"
+#include "blend.hpp"
 #include "draw.hpp"
 #include "internal.hpp"
 #include "win32k.hpp"
@@ -162,6 +163,7 @@ struct Channel : pn::Object {
         auto it = resources.find(id);
         return it == resources.end() ? nullptr : it->second;
     }
+    std::vector<u32> sheet;  // a window's picture while it is drawn
     u32 run(u64 at, u64 end);
     bool draw();  // true: something in it moves
 };
@@ -296,7 +298,6 @@ struct Canvas {
 u32 scaled(u32 p, u32 k) {  // k of 256
     return ((p & 0xFF00FF) * k >> 8 & 0xFF00FF) | ((p >> 8 & 0xFF00FF) * k & 0xFF00FF00);
 }
-u32 over(u32 s, u32 d) { return s + scaled(d, 256 - (s >> 24) - (s >> 31)); }
 
 // Draws `from` of a picture at `to` (local coordinates) through m.
 void picture(Canvas& cv, const Frame& f, const Box& from, const Box& to, const Matrix& m, const Box& clip, float opacity) {
@@ -314,10 +315,9 @@ void picture(Canvas& cv, const Frame& f, const Box& from, const Box& to, const M
         for (i32 y = y0; y < y1; ++y) {
             const u32* s = f.row(y + dy) + dx;
             u32* d = cv.px + size_t(y) * cv.w;
-            if (solid && k == 256)
-                for (i32 x = x0; x < x1; ++x) d[x] = s[x] | 0xFF000000;
+            if (k == 256) over_row(d + x0, s + x0, x1 - x0, solid);
             else
-                for (i32 x = x0; x < x1; ++x) d[x] = over(k == 256 ? s[x] | solid : scaled(s[x] | solid, k), d[x]);
+                for (i32 x = x0; x < x1; ++x) d[x] = over_one(scaled(s[x] | solid, k), d[x]);
         }
         return;
     }
@@ -330,7 +330,7 @@ void picture(Canvas& cv, const Frame& f, const Box& from, const Box& to, const M
             if (px < 0 || py < 0 || px >= f.width || py >= f.height) continue;
             u32 s = f.row(py)[px] | solid;
             u32& d = cv.px[size_t(y) * cv.w + x];
-            d = over(k == 256 ? s : scaled(s, k), d);
+            d = over_one(k == 256 ? s : scaled(s, k), d);
         }
 }
 
@@ -411,18 +411,33 @@ bool Channel::draw() {
         if (!w) continue;
         i32 cx = w->client().width(), cy = w->client().height();
         if (cx <= 0 || cy <= 0 || cx > 8192 || cy > 8192) continue;
-        if (w->over_w != cx || w->over_h != cy) {
+        bool all = w->over_w != cx || w->over_h != cy || !w->over;
+        if (all) {
             if (w->over) shm_free(reinterpret_cast<u64>(w->over));
             w->over = gp<u32>(shm_alloc(u64(cx) * u64(cy) * 4));
             w->over_w = cx;
             w->over_h = cy;
         }
         w->top()->overlays = true;
-        std::memset(w->over, 0, size_t(cx) * cy * 4);
-        Canvas cv{w->over, cx, cy, now_ns()};
+        // Drawn aside first: only what is different from before goes to the screen.
+        sheet.assign(size_t(cx) * cy, 0);
+        Canvas cv{sheet.data(), cx, cy, now_ns()};
         visual(cv, *root, {}, {0, 0, float(cx), float(cy)}, 1, 0);
         moves |= cv.moves;
-        damage(w->client());
+        Rect r{cx, cy, 0, 0};
+        for (i32 y = 0; y < cy; ++y) {
+            const u32* now = sheet.data() + size_t(y) * cx;
+            u32* was = w->over + size_t(y) * cx;
+            i32 a = 0, b = cx;
+            if (!all) {
+                if (std::memcmp(now, was, size_t(cx) * 4) == 0) continue;
+                while (now[a] == was[a]) ++a;
+                while (now[b - 1] == was[b - 1]) --b;
+            }
+            std::memcpy(was + a, now + a, size_t(b - a) * 4);
+            r = {std::min(r.left, a), std::min(r.top, y), std::max(r.right, b), y + 1};
+        }
+        if (r.bottom > r.top) damage({w->client().left + r.left, w->client().top + r.top, w->client().left + r.right, w->client().top + r.bottom});
     }
     return moves;
 }
@@ -456,6 +471,29 @@ void redraw() {
     }).detach();
 }
 
+// The same on a thread of its own, as DWM does it: a program that has presented goes on with its next frame. What comes
+// while it draws is drawn once, afterwards.
+void redraw_soon() {
+    static auto& mu = *new std::mutex;
+    static auto& cv = *new std::condition_variable;
+    static bool wanted = false, there = false;
+    std::lock_guard lk(mu);
+    wanted = true;
+    cv.notify_one();
+    if (there) return;
+    there = true;
+    std::thread([] {
+        for (;;) {
+            {
+                std::unique_lock lk(mu);
+                cv.wait(lk, [] { return wanted; });
+                wanted = false;
+            }
+            redraw();
+        }
+    }).detach();
+}
+
 }  // namespace
 
 std::shared_ptr<Frame> shown_frame(u64 surface) {
@@ -466,7 +504,14 @@ bool show_frame(u64 surface, std::shared_ptr<Frame> f) {
     auto s = object_as<Surface>(surface);
     if (!s) return false;
     s->set(std::move(f));
-    redraw();
+    std::shared_ptr<Surface> drawn;
+    {
+        std::lock_guard lk(g_mu);
+        drawn = g_token_surface.lock();
+    }
+    // A texture of surfaces is read where the program draws on it, which it does not while this runs.
+    if (auto t = drawn ? drawn->get() : nullptr; t && t->live) redraw();
+    else redraw_soon();
     return true;
 }
 void show_texture(std::shared_ptr<Frame> f) {
@@ -595,12 +640,12 @@ NTSYS(NtDCompositionSynchronize) { return st::SUCCESS; }
 // NtDCompositionGetFrameStatistics({last frame, rate {60, 1}, now, frequency, next frame}* out, ...)
 NTSYS(NtDCompositionGetFrameStatistics) {
     if (u64 p = c.arg(0)) {
-        u64 now = now_ns() / 100, frame = 10000000 / 60;
+        u64 now = performance_counter(), second = performance_frequency(), frame = second / 60;
         *gp<u64>(p) = now / frame * frame;
         *gp<u32>(p + 8) = 60;
         *gp<u32>(p + 0xC) = 1;
         *gp<u64>(p + 0x10) = now;
-        *gp<u64>(p + 0x18) = 10000000;
+        *gp<u64>(p + 0x18) = second;
         *gp<u64>(p + 0x20) = (now / frame + 1) * frame;
     }
     return st::SUCCESS;

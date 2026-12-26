@@ -22,6 +22,7 @@
 #include "spawn.hpp"
 #include "ke.hpp"
 #include "log.hpp"
+#include "oldcpu.hpp"
 #include "syscall.hpp"
 #include "vm.hpp"
 #include "win32k/session.hpp"
@@ -218,7 +219,7 @@ static bool emulate_sysreg(ucontext_t* uc) {
     if (!AddressSpace::get().readable(pc, 4)) return false;
     u32 insn = *gp<u32>(pc);
     const u32 op = insn & 0xFFF00000;
-    const u32 sysreg = (insn >> 5) & 0x7FFF;  // op0:op1:CRn:CRm:op2 without the top op0 bit
+    const u32 sysreg = (insn >> 5) & 0x7FFF;  // o0:op1:CRn:CRm:op2
     const u32 rt = insn & 0x1F;
     if (op == 0xD5100000) {  // MSR: ignore writes to EL0 PMU registers instead of faulting
         switch (sysreg) {
@@ -242,7 +243,7 @@ static bool emulate_sysreg(ucontext_t* uc) {
     if (op != 0xD5300000) return false;  // MRS
     u64 value;
     switch (sysreg) {
-        case 0x5CE8:  // PMCCNTR_EL0 (S3_3_C9_C13_0): the cycle counter; the virtual count stands in
+        case 0x5CE8:  // PMCCNTR_EL0 (S3_3_C9_C13_0): virtual count stands in for the cycle counter
         case 0x5F01:  // CNTPCT_EL0 (S3_3_C14_C0_1): some kernels restrict physical counter access
         case 0x5F02:  // CNTVCT_EL0 (S3_3_C14_C0_2)
         case 0x5F05:  // CNTPCTSS_EL0 (S3_3_C14_C0_5, FEAT_ECV)
@@ -259,8 +260,8 @@ static bool emulate_sysreg(ucontext_t* uc) {
         case 0x5CE5:  // PMSELR_EL0 (S3_3_C9_C12_5)
         case 0x5CE6:  // PMCEID0_EL0 (S3_3_C9_C12_6)
         case 0x5CE7:  // PMCEID1_EL0 (S3_3_C9_C12_7)
-        case 0x5CE9:  // PMXEVTYPER_EL0
-        case 0x5CEA:  // PMXEVCNTR_EL0
+        case 0x5CE9:  // PMXEVTYPER_EL0 (S3_3_C9_C13_1)
+        case 0x5CEA:  // PMXEVCNTR_EL0 (S3_3_C9_C13_2)
         case 0x5CF0:  // PMUSERENR_EL0 (S3_3_C9_C14_0)
         case 0x5CF3:  // PMOVSSET_EL0 (S3_3_C9_C14_3)
             value = 0;
@@ -273,28 +274,54 @@ static bool emulate_sysreg(ucontext_t* uc) {
     return true;
 }
 
+// The kernel does the work of an instruction this processor does not have (oldcpu.hpp). A fault meanwhile is the program's.
+struct Stand {
+    sigjmp_buf back;
+    int sig = 0, code = 0;
+    u64 addr = 0;
+};
+static thread_local Stand* t_stand = nullptr;
+
 static void on_fault(int sig, siginfo_t* si, void* ucv) {
     ENTER_HOST();
     auto* uc = static_cast<ucontext_t*>(ucv);
     u64 pc = uc->uc_mcontext.pc;
+    if (Stand* s = t_stand; s && (sig == SIGSEGV || sig == SIGBUS)) {
+        s->sig = sig, s->code = si->si_code, s->addr = reinterpret_cast<u64>(si->si_addr);
+        siglongjmp(s->back, 1);
+    }
     if (host_pc(pc) || !g_ntdll.KiUserExceptionDispatcher) dump_and_die(strsignal(sig), si, uc);
-    if (sig == SIGILL && emulate_sysreg(uc)) return;
+    u64 addr = reinterpret_cast<u64>(si->si_addr);
+    int code = si->si_code;
+    bool stood = false;
+    if (sig == SIGILL) {
+        Stand s;
+        if (sigsetjmp(s.back, 0) == 0) {
+            t_stand = &s;
+            const bool done = run_atomic(uc);
+            t_stand = nullptr;
+            if (done || emulate_sysreg(uc)) return;
+        } else {
+            t_stand = nullptr;
+            sig = s.sig, code = s.code, addr = s.addr, stood = true;
+        }
+    }
 
     ExceptionRecord rec{};
     rec.ExceptionAddress = pc;
-    u64 addr = reinterpret_cast<u64>(si->si_addr);
     switch (sig) {
         case SIGSEGV:
         case SIGBUS: {
             if (sig == SIGSEGV && AddressSpace::get().clear_guard(addr)) {
                 rec.ExceptionCode = st::GUARD_PAGE_VIOLATION;
-            } else if (sig == SIGBUS && si->si_code == BUS_ADRALN) {
+            } else if (sig == SIGBUS && code == BUS_ADRALN) {
                 rec.ExceptionCode = st::DATATYPE_MISALIGNMENT;
             } else {
                 rec.ExceptionCode = st::ACCESS_VIOLATION;
             }
             u64 esr = fault_esr(uc);
             u64 kind = addr == pc ? 8 : ((esr >> 6) & 1);  // execute, write, read
+            if (stood) kind = !atomic_only_reads(*gp<u32>(pc));
             rec.NumberParameters = 2;
             rec.ExceptionInformation[0] = kind;
             rec.ExceptionInformation[1] = addr;
@@ -306,7 +333,8 @@ static void on_fault(int sig, siginfo_t* si, void* ucv) {
         }
         case SIGILL:
             rec.ExceptionCode = st::ILLEGAL_INSTRUCTION;
-            if (g_verbose >= 1 && AddressSpace::get().readable(pc, 4))
+            // Windows' own libraries try one as they start (CurrentEL), and handle it.
+            if (g_verbose >= 2 && AddressSpace::get().readable(pc, 4))
                 logf("[exception] illegal instruction %08x at pc=%llx", *gp<u32>(pc), (unsigned long long)pc);
             break;
         case SIGFPE:

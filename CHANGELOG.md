@@ -1,5 +1,59 @@
 # Changelog
 
+## 0.1.7
+
+- **Windows keeps the user's own folder**, by [@Alihkhawaher](https://github.com/Alihkhawaher). After a program such as Edge had loaded
+  the profile, Windows went on with a temporary one: File Explorer said that `C:\Users\TEMP\Desktop` is unavailable, and what
+  programs saved could be lost. A Windows that has it is put right at its next start, with what programs have saved in the temporary
+  folders.
+- **Smoother windows**, by [@BaranBey1331](https://github.com/BaranBey1331): transparent windows are put together about three times as
+  fast, and the time that takes counts towards the next picture instead of delaying it.
+
+## 0.1.6
+
+- **The log is a file now**: *Help and feedback* → *Report a problem* saves it in `Download/PocketNT`, to attach to an issue or to share.
+  It has the whole logs of the last three starts of Windows with the time of each line, so a crash is still in it after Windows
+  was started again.
+- For developers: GitHub installs Windows and runs the guest tests for every pull request.
+
+## 0.1.5
+
+More phones reach the desktop, and what users of PocketNT wrote for it.
+
+**Fixed**
+
+- **The desktop appears on phones with older processors**, such as the Snapdragon 680 (SM6225): ARMv8.0, with Cortex-A53, A57,
+  A72 or A73. Windows 11 uses instructions that came with ARMv8.1, and they stopped it without a word. PocketNT does their
+  work there now, which is slower than on newer phones. We have no such phone: it was tried on a Pixel that does without
+  them.
+- **When the phone's storage was full once**, Windows forgot every later change to its registry, also after there was space
+  again: settings and installed programs did not stay. That no longer happens, and a registry that has it already is mended
+  at the next start.
+
+**Google Chrome and video**, by [@Alihkhawaher](https://github.com/Alihkhawaher)
+
+- Google Chrome starts maximized, and on processors before ARMv8.3 JavaScript no longer crashes. Without a GPU it drew one
+  picture in two seconds; now a composed frame gives its place in the queue back.
+- Video is smoother: programs find the display through DXGI and are told when its next picture begins, and windows are put
+  together beside the program that draws.
+- VLC shows its picture as it comes: the GPU driver speaks Direct3D 11.1 and has the video interface, which video players ask
+  for. It decodes no video yet, so they do that on the processor. VLC's window opens to the size of the video.
+- The taskbar goes away while a program fills the whole screen, as a video in full screen does.
+- Programs made with Qt, VLC among them, no longer show half-size letters with wide gaps.
+- Programs read the performance counter from the processor, without a system call.
+- The keyboard has more time to come by itself after a tap on a text field, for slower phones.
+- The services for printing and for finding devices on the network start. Windows' printers are not there yet.
+
+**Touch**, by [@delusional-png](https://github.com/delusional-png)
+
+- Three and four fingers do what they do on a Windows touchpad: all windows, the desktop, the next window, a window to one side
+  ([list](docs/use.md)). Android's own gestures with three fingers have to be off for that.
+
+**For programs and reports**, by [@BaranBey1331](https://github.com/BaranBey1331)
+
+- Threads keep their names, and more of what .NET, Electron and tools for measuring ask Windows and the processor is answered.
+- A report keeps the lines about errors from the middle of a long log.
+
 ## 0.1.4
 
 The GPU of more phones. Until now Direct3D 11 was drawn by the GPU only on phones with a PowerVR like the Pixel 10's; on others the

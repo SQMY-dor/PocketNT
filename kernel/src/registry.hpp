@@ -74,6 +74,8 @@ NTSTATUS reg_open(const std::u16string& path, bool open_link, std::shared_ptr<Re
 NTSTATUS reg_create(const std::u16string& path, u32 options, const std::u16string& cls,
                     std::shared_ptr<RegNode>& out, bool& created);
 NTSTATUS reg_delete(RegNode& n);
+// Whether a key is the root of the person's own registry, which is there from the start.
+bool reg_is_users(const RegNode& n);
 NTSTATUS reg_rename(RegNode& n, const std::u16string& name);
 
 const RegValue* reg_value(RegNode& n, const std::u16string& name);

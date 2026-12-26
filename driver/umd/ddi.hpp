@@ -1,4 +1,4 @@
-// The part of Direct3D's driver interface this driver needs: Direct3D 11.0, as Microsoft
+// The part of Direct3D's driver interface this driver needs: Direct3D 11.1, as Microsoft
 // documents it for user-mode display drivers (d3d10umddi.h, dxgiddi.h, d3dumddi.h).
 #pragma once
 #include <windows.h>
@@ -37,9 +37,18 @@ enum Fn {
     CsSetShaderResources, CsSetSamplers, CsSetConstantBuffers, CalcPrivateUnorderedAccessViewSize, CreateUnorderedAccessView,
     DestroyUnorderedAccessView, ClearUnorderedAccessViewUint, ClearUnorderedAccessViewFloat, CsSetUnorderedAccessViews, Dispatch,
     DispatchIndirect, SetResourceMinLOD, CopyStructureCount, RecycleCommandList, RecycleCreateCommandList, RecycleCreateDeferredContext,
-    RecycleDestroyCommandList, kFunctions
+    RecycleDestroyCommandList,
+    // Direct3D 11.1
+    Discard, AssignDebugBinary, DynamicConstantBufferMapNoOverwrite, CheckDirectFlipSupport, ClearView, kFunctions
 };
-static_assert(kFunctions == 150);
+static_assert(kFunctions == 155);
+
+// D3D11_1DDI_VIDEODEVICEFUNCS, by position: those that have to say something. A driver without them gets no device for a
+// program that asks for D3D11_CREATE_DEVICE_VIDEO_SUPPORT, as video players do.
+enum VideoFn {
+    VideoDecoderProfileCount = 0, CheckVideoDecoderFormat = 2, VideoDecoderConfigCount = 3, VideoDecoderBufferTypeCount = 5,
+    CheckVideoProcessorFormat = 17, VideoProcessorCaps = 18, ContentProtectionCaps = 58, kVideoFunctions = 81
+};
 
 struct AdapterFuncs {  // D3D10_2DDI_ADAPTERFUNCS
     SIZE_T (*CalcPrivateDeviceSize)(Handle adapter, const UINT* versions);

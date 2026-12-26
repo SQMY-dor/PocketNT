@@ -158,7 +158,14 @@ void draw_line(Dc& d, i32 x0, i32 y0, i32 x1, i32 y1, u32 pixel) {
     touched(d, done);
 }
 
-std::shared_ptr<FontInstance> dc_font(Dc& d) {
+void world_scale(const Dc& d, float& x, float& y) {
+    const float* m = d.world;
+    bool plain = std::fabs(m[1]) + std::fabs(m[2]) < 0.001f && m[0] > 0 && m[3] > 0;
+    x = plain ? m[0] : 1;
+    y = plain ? m[3] : 1;
+}
+
+std::shared_ptr<FontInstance> dc_font(Dc& d, float scale) {
     auto f = gdi_get_as<Font>(d.font ? d.font : stock_object(13), GDI_FONT);
     if (!f) f = gdi_get_as<Font>(stock_object(13), GDI_FONT);
     if (!f) return nullptr;
@@ -168,7 +175,10 @@ std::shared_ptr<FontInstance> dc_font(Dc& d) {
         if (face == u"System") h = dp(-12);
         face = installed_language().ui_font;
     }
-    return font_instance(face, h, f->weight, f->italic, f->underline, f->strikeout, f->charset);
+    auto i = font_instance(face, h, f->weight, f->italic, f->underline, f->strikeout, f->charset);
+    if (!i || scale == 1) return i;
+    h = static_cast<i32>(std::lround((h ? h : -i->em) * scale));
+    return font_instance(face, h ? h : -1, f->weight, f->italic, f->underline, f->strikeout, f->charset);
 }
 
 i32 text_width(FontInstance& f, const char16_t* s, size_t n, bool glyphs) {
@@ -513,13 +523,19 @@ NTSYS(NtGdiExtTextOutW) {
     u64 prc = c.arg(4), str = c.arg(5);
     u32 n = c.arg32(6);
     u64 pdx = c.arg(7);
-    auto f = dc_font(*d);
+    float kx, ky;
+    world_scale(*d, kx, ky);
+    auto f = dc_font(*d, ky);
     if (!f) return 0;
+    auto to_x = [&](i32 v) { return static_cast<i32>(std::lround(v * kx)); };
+    auto to_y = [&](i32 v) { return static_cast<i32>(std::lround(v * ky)); };
     u32 align = *gp<u32>(d->user + dca::lTextAlign);
     if (align & 1) {  // TA_UPDATECP
         x = *gp<i32>(d->user + dca::ptlCurrent);
         y = *gp<i32>(d->user + dca::ptlCurrent + 4);
     }
+    const i32 from = x;
+    x = to_x(x), y = to_y(y);
     const char16_t* s = str ? gp<char16_t>(str) : u"";
     bool glyphs = (flags & 0x10) != 0;  // ETO_GLYPH_INDEX
     std::vector<i32> dx, dy;
@@ -527,10 +543,15 @@ NTSYS(NtGdiExtTextOutW) {
         dx.resize(n);
         if (flags & 0x2000) {
             dy.resize(n);
-            for (u32 i = 0; i < n; ++i) dy[i] = gp<i32>(pdx)[2 * i + 1];
+            for (u32 i = 0; i < n; ++i) dy[i] = to_y(gp<i32>(pdx)[2 * i + 1]);
         }
         bool pdy = (flags & 0x2000) != 0;  // ETO_PDY: x,y pairs
-        for (u32 i = 0; i < n; ++i) dx[i] = gp<i32>(pdx)[pdy ? 2 * i : i];
+        i32 at = 0;  // rounded where each character stands, so that the error does not add up
+        for (u32 i = 0; i < n; ++i) {
+            i32 step = gp<i32>(pdx)[pdy ? 2 * i : i];
+            dx[i] = to_x(at + step) - to_x(at);
+            at += step;
+        }
     }
     i32 width = 0;
     if (!dx.empty()) for (i32 v : dx) width += v;
@@ -548,6 +569,7 @@ NTSYS(NtGdiExtTextOutW) {
     Rects saved = d->clips;
     if (prc) {
         Rect r = *gp<Rect>(prc);
+        r = {to_x(r.left), to_y(r.top), to_x(r.right), to_y(r.bottom)};
         Rect dr = offset(r, d->org_x, d->org_y);
         if (flags & 2) fill(*d, dr, bg);  // ETO_OPAQUE
         if (flags & 4) {                   // ETO_CLIPPED
@@ -561,7 +583,7 @@ NTSYS(NtGdiExtTextOutW) {
                   glyphs, dy.empty() ? nullptr : dy.data());
     }
     d->clips = std::move(saved);
-    if (align & 1) *gp<i32>(d->user + dca::ptlCurrent) = x + width;
+    if (align & 1) *gp<i32>(d->user + dca::ptlCurrent) = from + static_cast<i32>(std::lround(width / kx));
     return 1;
 }
 

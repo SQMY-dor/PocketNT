@@ -1433,6 +1433,7 @@ Pipeline& compute_pipeline(Variant* v) {
 struct Stage {
     u32 shader = 0;
     u32 constants[16] = {}, textures[128] = {}, samplers[16] = {};
+    u32 constants_at[16] = {};         // where in its buffer each begins
     bool dirty = true;                 // the set has to be written again
     VkDescriptorSet set = {};          // the last one,
     Variant* set_for = nullptr;        // for this,
@@ -1778,7 +1779,7 @@ void bind_stage(Stage& s, Variant* v, VkPipelineLayout layout, u32 set, VkPipeli
     for (auto& c : v->constants) {
         Buffer* b = g_buffers.get(s.constants[c.slot]);
         buffers[n] = b ? g_arenas[b->at.arena].buffer : VkBuffer{};
-        offsets[n] = b ? b->at.offset : 0;
+        offsets[n] = b ? b->at.offset + s.constants_at[c.slot] : 0;
         if (same && buffers[n] != s.set_buffers[n]) same = false;
         ++n;
     }
@@ -2709,7 +2710,11 @@ void run(const Command* c) {
     }
     case Op::Constants: {
         auto& k = as<BindCmd>(c);
-        memcpy(x.stage[k.stage].constants + k.start, &k + 1, k.count * 4);
+        auto* ids = reinterpret_cast<const u32*>(&k + 1);
+        for (u32 i = 0; i < k.count && k.start + i < 16; ++i) {
+            x.stage[k.stage].constants[k.start + i] = ids[i];
+            x.stage[k.stage].constants_at[k.start + i] = k.parts ? ids[k.count + i] : 0;
+        }
         break;
     }
     case Op::Textures: {
@@ -2804,6 +2809,28 @@ void run(const Command* c) {
         break;
     }
     case Op::ClearUav: clear_uav(as<ClearCmd>(c)); break;
+    case Op::ClearRects: {
+        auto& k = as<ClearRectsCmd>(c);
+        auto v = g_views[k.all.view];
+        if (!v || !v->view) break;
+        VkClearAttachment a{VK_IMAGE_ASPECT_COLOR_BIT, 0, clear_value(k.all, *v)};
+        bool here = false;
+        for (u32 i = 0; i < 8 && g_rec.rendering; ++i)
+            if (x.targets.target[i] == k.all.view) here = true, a.colorAttachment = i;
+        if (!here) {
+            end_rendering();
+            render_to(&v, 1, nullptr, {});
+        }
+        auto* r = reinterpret_cast<const int32_t(*)[4]>(&k + 1);
+        for (u32 i = 0; i < k.count; ++i) {
+            int32_t l = std::max(0, r[i][0]), t = std::max(0, r[i][1]), w = std::min(int32_t(v->width), r[i][2]) - l, h = std::min(int32_t(v->height), r[i][3]) - t;
+            if (w <= 0 || h <= 0) continue;
+            VkClearRect one{{{l, t}, {u32(w), u32(h)}}, 0, std::max(1u, v->is.count)};
+            vkCmdClearAttachments(g_cmd, 1, &a, 1, &one);
+        }
+        if (!here) end_rendering();
+        break;
+    }
 
     case Op::Draw: {
         auto& k = as<DrawCmd>(c);

@@ -315,7 +315,7 @@ NTSYS(NtGdiModifyWorldTransform) {
         return 0;
     }
     if (std::fabs(d->world[0] - 1) + std::fabs(d->world[3] - 1) + std::fabs(d->world[1]) + std::fabs(d->world[2]) > 0.001f)
-        logf("[win32k] world transform %g %g %g %g: only the translation is applied", d->world[0], d->world[1], d->world[2], d->world[3]);
+        PN_INFO("[win32k] world transform %g %g %g %g: only the translation is applied, and the scale to text", d->world[0], d->world[1], d->world[2], d->world[3]);
     update_matrix(*d);
     return 1;
 }

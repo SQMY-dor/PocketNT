@@ -73,7 +73,7 @@ export default function Home() {
 
           <section>
             <h2>Programs you know</h2>
-            <p>These run with version 0.1.4.</p>
+            <p>These run with version 0.1.7.</p>
             <div className={styles.two}>
               <Picture name="firefox" alt="Firefox showing the website of PocketNT">Firefox. Microsoft Edge runs too.</Picture>
               <Picture name="vscode" alt="Visual Studio Code with a small web server in JavaScript">Visual Studio Code, an Electron program.</Picture>

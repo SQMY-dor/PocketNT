@@ -114,7 +114,7 @@ struct Dc : GdiObject {
     bool memory = false;
     u64 bitmap = 0;  // selected bitmap of a memory DC
     u64 font = 0;    // selected font
-    float world[6] = {1, 0, 0, 1, 0, 0};  // XFORM; only its translation moves what is drawn
+    float world[6] = {1, 0, 0, 1, 0, 0};  // XFORM; its translation moves what is drawn, its scale sizes text
     struct Saved {
         std::vector<u8> attr;
         std::vector<Rect> region;

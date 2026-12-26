@@ -246,6 +246,11 @@ final class PanelView extends View {
         if (link == null) return true;
         if (e.isFromSource(InputDevice.SOURCE_MOUSE)) return onMouse(e);
         if (e.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS) return onPen(e);
+        if (multiActive) return onMultiGesture(e);
+        if (e.getActionMasked() == MotionEvent.ACTION_POINTER_DOWN && e.getPointerCount() >= 3 && zoom <= 1.05f) {
+            startMultiGesture(e);
+            return true;
+        }
         float x = e.getX(), y = e.getY();
         // Not only for a finger that comes: it may have come before there was anything to touch.
         if (speed == null) speed = VelocityTracker.obtain();
@@ -402,6 +407,106 @@ final class PanelView extends View {
         return horizontal ? (e.getX(0) + e.getX(1)) / 2 : (e.getY(0) + e.getY(1)) / 2;
     }
 
+    // ---- Multi-finger Windows touchpad gestures (3- and 4-finger) ----
+
+    private static final int VK_TAB = 0x09, VK_SHIFT = 0x10, VK_MENU = 0x12, VK_LWIN = 0x5B;
+    private static final int VK_LEFT = 0x25, VK_UP = 0x26, VK_RIGHT = 0x27, VK_DOWN = 0x28;
+    private static final int VK_D = 0x44, VK_S = 0x53, VK_N = 0x4E;
+
+    private boolean multiActive, multiFired, multiMoved;
+    private int multiMax;
+    private float multiStartX, multiStartY;
+    private long multiStartTime;
+
+    private void startMultiGesture(MotionEvent e) {
+        removeCallbacks(longPress);
+        removeCallbacks(decide);
+        if (doing == Doing.DRAGGING) press(atX, atY, 0);
+        doing = Doing.NOTHING;
+        multiActive = true;
+        multiFired = false;
+        multiMoved = false;
+        multiMax = e.getPointerCount();
+        multiStartX = averageAll(e, true);
+        multiStartY = averageAll(e, false);
+        multiStartTime = SystemClock.uptimeMillis();
+    }
+
+    private boolean onMultiGesture(MotionEvent e) {
+        switch (e.getActionMasked()) {
+            case MotionEvent.ACTION_POINTER_DOWN:
+                if (e.getPointerCount() > multiMax) {
+                    multiMax = e.getPointerCount();
+                    if (!multiFired) {
+                        multiStartX = averageAll(e, true);
+                        multiStartY = averageAll(e, false);
+                    }
+                }
+                return true;
+            case MotionEvent.ACTION_MOVE: {
+                if (multiFired || e.getPointerCount() < 3) return true;
+                float dx = averageAll(e, true) - multiStartX;
+                float dy = averageAll(e, false) - multiStartY;
+                float dist = (float) Math.hypot(dx, dy);
+                if (dist > dp(16)) multiMoved = true;
+                if (dist >= dp(48)) {
+                    multiFired = true;
+                    boolean horiz = Math.abs(dx) > Math.abs(dy);
+                    if (multiMax >= 4) {
+                        if (horiz) sendChord(VK_LWIN, 0, dx < 0 ? VK_LEFT : VK_RIGHT);
+                        else sendChord(VK_LWIN, 0, dy < 0 ? VK_UP : VK_DOWN);
+                    } else {
+                        if (horiz) sendChord(VK_MENU, dx < 0 ? VK_SHIFT : 0, VK_TAB);
+                        else sendChord(VK_LWIN, 0, dy < 0 ? VK_TAB : VK_D);
+                    }
+                }
+                return true;
+            }
+            case MotionEvent.ACTION_UP:
+                if (!multiFired && !multiMoved && SystemClock.uptimeMillis() - multiStartTime < 380) {
+                    if (multiMax >= 4) sendChord(VK_LWIN, 0, VK_N);
+                    else sendChord(VK_LWIN, 0, VK_S);
+                }
+                resetMultiGesture();
+                return true;
+            case MotionEvent.ACTION_CANCEL:
+                resetMultiGesture();
+                return true;
+            default:
+                return true;
+        }
+    }
+
+    private void resetMultiGesture() {
+        multiActive = false;
+        multiFired = false;
+        multiMoved = false;
+        multiMax = 0;
+        doing = Doing.NOTHING;
+    }
+
+    private void sendChord(int mod1, int mod2, int vk) {
+        if (link == null) return;
+        performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+        if (mod1 != 0) link.key(mod1, true);
+        if (mod2 != 0) link.key(mod2, true);
+        link.key(vk, true);
+        link.key(vk, false);
+        if (mod2 != 0) link.key(mod2, false);
+        if (mod1 != 0) link.key(mod1, false);
+    }
+
+    private static float averageAll(MotionEvent e, boolean horizontal) {
+        float sum = 0;
+        int n = e.getPointerCount();
+        for (int i = 0; i < n; i++) sum += horizontal ? e.getX(i) : e.getY(i);
+        return sum / Math.max(1, n);
+    }
+
+    private float dp(float v) {
+        return v * getResources().getDisplayMetrics().density;
+    }
+
     // ---- A pen and a mouse ----
 
     /** A pen points where it is, and presses when it touches. */
@@ -523,7 +628,7 @@ final class PanelView extends View {
         if (caret.isEmpty()) {
             if (byItself && keyboardWanted) showKeyboard(false);
             byItself = false;
-        } else if (!keyboardWanted && SystemClock.uptimeMillis() - tapTime < 1500
+        } else if (!keyboardWanted && SystemClock.uptimeMillis() - tapTime < 2500
                 && caretWindow.contains((int) toDesktopX(tapX), (int) toDesktopY(tapY))) {
             byItself = true;
             tapTime = 0;
