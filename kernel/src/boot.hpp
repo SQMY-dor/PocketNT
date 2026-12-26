@@ -33,6 +33,23 @@ std::vector<u8> default_activation_context(const std::u16string& program, u64 ba
 std::shared_ptr<Section> open_image_section(const std::u16string& nt_path, NTSTATUS& status);
 u64 system_time_100ns();
 u64 interrupt_time_100ns();
+// What QueryPerformanceCounter tells: the processor's counter, which ntdll reads directly when
+// QpcBypassEnabled is set (e.g. 19.2 MHz on Snapdragon 8 Elite). Falls back to 10 MHz if unknown.
+inline u64 counter_frequency() {
+    u64 v = 0;
+    asm volatile("mrs %0, cntfrq_el0" : "=r"(v));
+    return v;
+}
+inline u64 performance_frequency() {
+    const u64 v = counter_frequency();
+    return v ? v : 10'000'000;
+}
+inline u64 performance_counter() {
+    if (!counter_frequency()) return interrupt_time_100ns();
+    u64 v = 0;
+    asm volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+}
 // In the session's host: keeps the time that programs read from memory. busy: something is going on.
 [[noreturn]] void keep_time(const std::atomic<u32>& microseconds);
 

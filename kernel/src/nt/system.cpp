@@ -1,7 +1,12 @@
 // System information, time, locale, the object directory and miscellaneous services.
 #include <fcntl.h>
 #include <sys/stat.h>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 #include <unistd.h>
+
+#include <algorithm>
 
 #include "../timezone.hpp"
 #include "../boot.hpp"
@@ -235,10 +240,22 @@ static NTSTATUS system_info(u32 cls, u64 buf, u32 len, u32* ret) {
             return put_fixed(buf, len, ret, v);
         }
         case 0x69: {  // SystemProcessorBrandString
-            const char brand[] = "ARMv9 Processor (PocketNT)";
-            if (ret) *ret = sizeof(brand);
-            if (len < sizeof(brand)) return st::INFO_LENGTH_MISMATCH;
-            std::memcpy(gp<void>(buf), brand, sizeof(brand));
+            static const std::string brand = [] {
+#ifdef __ANDROID__
+                char mfg[PROP_VALUE_MAX] = {}, model[PROP_VALUE_MAX] = {};
+                __system_property_get("ro.soc.manufacturer", mfg);
+                __system_property_get("ro.soc.model", model);
+                if (model[0]) {
+                    std::string s = mfg[0] ? std::string(mfg) + " " + model : std::string(model);
+                    return s + " ARM64 (PocketNT)";
+                }
+#endif
+                return std::string("ARM64 Processor (PocketNT)");
+            }();
+            const u32 need = static_cast<u32>(brand.size() + 1);
+            if (ret) *ret = need;
+            if (len < need) return st::INFO_LENGTH_MISMATCH;
+            std::memcpy(gp<void>(buf), brand.c_str(), need);
             return st::SUCCESS;
         }
         case 0x1c:    // SystemTimeAdjustmentInformation {adjustment, increment, disabled}: 15.625 ms, none
@@ -325,7 +342,9 @@ static NTSTATUS system_info(u32 cls, u64 buf, u32 len, u32* ret) {
         case 0x6A:   // SystemManufacturingInformation-ish probes
         case 0x7E:
         case 0x8C:
+        case 0x8F:   // SystemSecureBootPolicyInformation (called by wldp.dll)
         case 0xA6:   // SystemFlags2 and friends
+        case 0xC5:   // SystemHypervisorSharedPageInformation (no hypervisor)
             return st::INVALID_INFO_CLASS;
     }
     PN_INFO("[system] NtQuerySystemInformation class 0x%x not supported", cls);
@@ -365,15 +384,31 @@ NTSYS(NtQuerySystemInformationEx) {
         std::memset(gp<void>(buf), 0, need);
         u64 at = buf;
         // PROCESSOR_RELATIONSHIP {Flags, EfficiencyClass, Reserved[20], GroupCount, GroupMask[]}
-        auto processor = [&](u32 relation, u64 mask) {
+        auto processor = [&](u32 relation, u64 mask, u8 eff = 0) {
             *gp<u32>(at) = relation;
             *gp<u32>(at + 4) = kCore;
+            *gp<u8>(at + 9) = eff;
             *gp<u16>(at + 0x1E) = 1;
             *gp<u64>(at + 0x20) = mask;
             at += kCore;
         };
-        if (cores)
-            for (u32 i = 0; i < n; ++i) processor(0, 1ull << i);
+        if (cores) {
+            // Distinguish big/prime clusters (e.g. SM8750 2+6 Oryon) by distinct max_mhz ascending.
+            auto ct = cpu_times();
+            std::vector<u32> tiers;
+            for (const auto& t : ct)
+                if (t.max_mhz) tiers.push_back(t.max_mhz);
+            std::sort(tiers.begin(), tiers.end());
+            tiers.erase(std::unique(tiers.begin(), tiers.end()), tiers.end());
+            for (u32 i = 0; i < n; ++i) {
+                u8 eff = 0;
+                if (i < ct.size() && tiers.size() > 1) {
+                    auto it = std::lower_bound(tiers.begin(), tiers.end(), ct[i].max_mhz);
+                    eff = static_cast<u8>(std::min<size_t>(it - tiers.begin(), 255));
+                }
+                processor(0, 1ull << i, eff);
+            }
+        }
         if (package) processor(3, all_cpus);
         if (node) {
             // NUMA_NODE_RELATIONSHIP {NodeNumber, Reserved[18], GroupCount, GroupMask[]}
@@ -409,8 +444,8 @@ NTSYS(NtQuerySystemTime) {
 }
 
 NTSYS(NtQueryPerformanceCounter) {
-    *gp<u64>(c.arg(0)) = interrupt_time_100ns();
-    if (c.arg(1)) *gp<u64>(c.arg(1)) = 10000000;
+    *gp<u64>(c.arg(0)) = performance_counter();
+    if (c.arg(1)) *gp<u64>(c.arg(1)) = performance_frequency();
     return st::SUCCESS;
 }
 

@@ -58,6 +58,7 @@ struct Thread : Object {
     bool exited = false;
     bool alerted = false;        // NtAlertThread
     bool id_alert = false;       // NtAlertThreadByThreadId
+    std::u16string name;         // ThreadNameInformation (Set/GetThreadDescription), guarded by wait_mutex()
     std::deque<Apc> apcs;  // user APCs, guarded by wait_mutex()
     // Control by other threads (trap.cpp). `control` is not zero while there is something to look at
     // before the thread goes back to its program; the rest is under wait_mutex().

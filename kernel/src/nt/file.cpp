@@ -518,7 +518,9 @@ static NTSTATUS fill_file_info(File* f, u32 cls, u64 buf, u32 len, u32& written)
         }
         case 7: if (!need(4)) return st::INFO_LENGTH_MISMATCH; *gp<u32>(buf) = 0; return st::SUCCESS;  // FileEaInformation
         case 8: if (!need(4)) return st::INFO_LENGTH_MISMATCH; *gp<u32>(buf) = file_rights(f->access); return st::SUCCESS;
-        case 9: {  // FileNameInformation
+        case 9:   // FileNameInformation
+        case 48:  // FileNormalizedNameInformation (host paths are already canonical)
+        {
             u32 n = static_cast<u32>(name_no_drive.size() * 2);
             written = 4 + n;
             if (len < 4) return st::INFO_LENGTH_MISMATCH;
@@ -601,6 +603,8 @@ static NTSTATUS fill_file_info(File* f, u32 cls, u64 buf, u32 len, u32& written)
     PN_INFO("[file] NtQueryInformationFile class %u not supported", cls);
     return st::INVALID_INFO_CLASS;
 }
+
+NTSYS(NtSetCachedSigningLevel) { return st::SUCCESS; }  // code signing policy is not enforced
 
 NTSYS(NtQueryInformationFile) {
     NTSTATUS s;

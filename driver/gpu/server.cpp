@@ -233,12 +233,14 @@ void init_device() {
     VkPhysicalDeviceRobustness2FeaturesEXT robust{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
     VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT divisor{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT};
     VkPhysicalDeviceMaintenance5FeaturesKHR m5{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
+    VkPhysicalDevice4444FormatsFeaturesEXT f4444{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT};
     auto chain = [&](auto& s) { *tail = &s, tail = &s.pNext; };
     bool has_xfb = want("VK_EXT_transform_feedback");
     if (has_xfb) chain(xfb);
     if (want("VK_EXT_robustness2")) chain(robust);
-    if (want("VK_EXT_vertex_attribute_divisor")) chain(divisor);
+    if (want("VK_EXT_vertex_attribute_divisor") || want("VK_KHR_vertex_attribute_divisor")) chain(divisor);
     if (want("VK_KHR_maintenance5")) chain(m5);
+    if (want("VK_EXT_4444_formats")) chain(f4444);
     VkPhysicalDeviceCustomBorderColorFeaturesEXT border{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
     if (want("VK_EXT_custom_border_color")) chain(border);
     vkGetPhysicalDeviceFeatures2(g_physical, &f);
@@ -260,7 +262,14 @@ void init_device() {
     if (tell && (g_old || !g_null)) log("[gpu] %s, null descriptors %u", g_old ? "as for Vulkan 1.1" : "dynamic rendering", g_null);
     f.features.robustBufferAccess = VK_FALSE;  // the arenas are the process's own memory
     robust.robustBufferAccess2 = VK_FALSE;
+    robust.robustImageAccess2 = VK_FALSE;
     f.features.pipelineStatisticsQuery = VK_FALSE;
+    if (new_api) {
+        // Avoid enabling unused driver paths that add overhead or alter memory management (e.g. Adreno 830).
+        v11.protectedMemory = VK_FALSE;
+        v12.bufferDeviceAddressCaptureReplay = VK_FALSE;
+        v13.robustImageAccess = VK_FALSE;
+    }
     g_can = f.features;
     float priority = 1;
     VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -306,7 +315,7 @@ void init_device() {
         Format x = format_of(i);
         u8 r = 0;
         VkFormatProperties p{}, d{};
-        if (x.color) vkGetPhysicalDeviceFormatProperties(g_physical, x.color, &p);
+        if (x.color && (x.color != VK_FORMAT_A8_UNORM_KHR || m5.maintenance5)) vkGetPhysicalDeviceFormatProperties(g_physical, x.color, &p);
         if (x.depth) vkGetPhysicalDeviceFormatProperties(g_physical, x.depth, &d);
         auto o = p.optimalTilingFeatures | (x.color ? 0 : d.optimalTilingFeatures);
         if (o & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) r |= Sampled;
@@ -412,6 +421,13 @@ int share_memory(const ArenaRequest& q, Way way, Arena& a, const char*& why) {
     VkExternalMemoryBufferCreateInfo xb{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, nullptr, VkExternalMemoryHandleTypeFlags(handle)};
     VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, way == Plain ? nullptr : &xb, 0, q.size, 0x1FF};
     if (p_begin_xfb) bc.usage |= VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT | VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT;
+    if (way == Exported || way == DmaBuf) {
+        VkPhysicalDeviceExternalBufferInfo eq{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO, nullptr, 0, bc.usage, handle};
+        VkExternalBufferProperties ep{VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
+        vkGetPhysicalDeviceExternalBufferProperties(g_physical, &eq, &ep);
+        if (!(ep.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT))
+            return fail("handle type is not exportable");
+    }
     if (vkCreateBuffer(g_dev, &bc, nullptr, &a.buffer)) return a.buffer = {}, fail("no such buffer");
     VkMemoryRequirements r;
     vkGetBufferMemoryRequirements(g_dev, a.buffer, &r);
@@ -437,10 +453,12 @@ int share_memory(const ArenaRequest& q, Way way, Arena& a, const char*& why) {
         if (p_fd_types(g_dev, handle, fd, &fp)) return fail("the driver does not know Linux' memory");
         r.memoryTypeBits &= fp.memoryTypeBits;
     }
-    // Cached memory is quicker to read back, when there is any for the buffer (Adreno has none).
+    // Cached memory is quicker to read back, when there is any for the buffer. Prefer hardware-coherent
+    // cached types first (e.g. Adreno 830 type 6/7) before non-coherent cached (type 3), then coherent uncached.
     constexpr u32 kSeen = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, kSame = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, kCached = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
     u32 t = ~0u;
-    if (a.cached) t = find_memory(r.memoryTypeBits, kSeen | kCached);
+    if (a.cached) t = find_memory(r.memoryTypeBits, kSeen | kSame | kCached);
+    if (t == ~0u && a.cached) t = find_memory(r.memoryTypeBits, kSeen | kCached);
     if (t == ~0u) t = find_memory(r.memoryTypeBits, kSeen | kSame, kCached);
     if (t == ~0u && way == Imported && !snooped) t = find_memory(r.memoryTypeBits, kSeen);
     if (t == ~0u) return fail("no memory that the processor sees");
@@ -471,8 +489,10 @@ int share_memory(const ArenaRequest& q, Way way, Arena& a, const char*& why) {
     auto *here = static_cast<volatile u32*>(m), *there = static_cast<volatile u32*>(other);
     bool same = true;
     const u64 last = q.size / 4 - 1;
+    VkMappedMemoryRange all{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, a.memory, 0, VK_WHOLE_SIZE};
     for (u64 at : {u64(0), last / 2, last}) {
         here[at] = 0x504E5400 + u32(at);
+        if (a.cached) vkFlushMappedMemoryRanges(g_dev, 1, &all);
         __sync_synchronize();
         same &= there[at] == 0x504E5400 + u32(at);
         here[at] = 0;
@@ -480,9 +500,10 @@ int share_memory(const ArenaRequest& q, Way way, Arena& a, const char*& why) {
     munmap(other, q.size);
     if (!same) return fail("the file is other memory");
     if (a.cached) {  // or what was just written comes out of the processor's cache later, over what the GPU wrote
-        VkMappedMemoryRange all{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, a.memory, 0, VK_WHOLE_SIZE};
         if (vkFlushMappedMemoryRanges(g_dev, 1, &all) || vkInvalidateMappedMemoryRanges(g_dev, 1, &all)) return fail("the memory cannot be flushed");
     }
+    if (g_probe || g_verbose)
+        log("[gpu] arena kind %u via %s (type %u, flags %x)", q.kind, kWayNames[way], t, u32(g_memory.memoryTypes[t].propertyFlags));
     a.map = static_cast<u8*>(m);
     return fd;
 }
@@ -1801,7 +1822,7 @@ void set_state() {
     vkCmdSetScissorWithCount(g_cmd, n, r);
     vkCmdSetCullMode(g_cmd, !raster || raster->is.cull == 3 ? VK_CULL_MODE_BACK_BIT : raster->is.cull == 2 ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_NONE);
     vkCmdSetFrontFace(g_cmd, raster && raster->is.ccw ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE);
-    vkCmdSetDepthBias(g_cmd, raster ? float(raster->is.bias) : 0, raster ? raster->is.clamp : 0, raster ? raster->is.slope : 0);
+    vkCmdSetDepthBias(g_cmd, raster ? float(raster->is.bias) : 0, raster && g_can.depthBiasClamp ? raster->is.clamp : 0, raster ? raster->is.slope : 0);
     auto* d = g_depths.get(x.depth);
     bool has = x.targets.depth != 0;
     vkCmdSetDepthTestEnable(g_cmd, has && (!d || d->is.enable));
@@ -1836,7 +1857,7 @@ void set_vertices() {
             }
             b[n] = q ? g_arenas[q->at.arena].buffer : g_zeros;
             o[n] = q ? q->at.offset + v.offset : 0;
-            stride[n++] = q ? v.stride : 0;
+            stride[n++] = q ? std::min(v.stride, g_props.limits.maxVertexInputBindingStride) : 0;
         }
     if (n < g_props.limits.maxVertexInputBindings) b[n] = g_zeros, o[n] = stride[n] = 0, ++n;  // what a shader reads that the layout does not have
     if (g_old) vkCmdBindVertexBuffers(g_cmd, 0, n, b, o);
