@@ -241,6 +241,12 @@ NTSYS(NtGdiDdDDIQueryAdapterInfo) {
         gp<u32>(data)[1] = 3;
         gp<u32>(data)[2] = 0;
         return st::SUCCESS;
+    case 6: case 53:  // ADAPTERADDRESS(_RENDER) {bus, device, function}
+        if (size < 12) return st::BUFFER_TOO_SMALL;
+        gp<u32>(data)[0] = 0;
+        gp<u32>(data)[1] = gpu ? 1 : 0;
+        gp<u32>(data)[2] = 0;
+        return st::SUCCESS;
     case 8: case 54:  // ADAPTERREGISTRYINFO {adapter, bios, dac, chip: [260]}
         if (size < 0x820) return st::BUFFER_TOO_SMALL;
         std::memset(gp<void>(data), 0, 0x820);
@@ -258,14 +264,8 @@ NTSYS(NtGdiDdDDIQueryAdapterInfo) {
         if (size < 8) return st::BUFFER_TOO_SMALL;
         *gp<u64>(data) = 10ull << 48 | u64(g_config.build) << 16 | 1;
         return st::SUCCESS;
-    case 26:  // ADAPTERADDRESS {bus, device, function}
-        if (size < 12) return st::BUFFER_TOO_SMALL;
-        gp<u32>(data)[0] = 0;
-        gp<u32>(data)[1] = gpu ? 1 : 0;
-        gp<u32>(data)[2] = 0;
-        return st::SUCCESS;
-    case 29: {  // NODEMETADATA {NodeOrdinalAndAdapterIndex (in), EngineType, FriendlyName[32], Flags, GpuMmuSupported, IoMmuSupported}
-        if (size < 0x4C) return st::BUFFER_TOO_SMALL;
+    case 25: {  // NODEMETADATA {NodeOrdinalAndAdapterIndex (in), EngineType, FriendlyName[32], Flags, Reserved, GpuMmuSupported, IoMmuSupported}
+        if (size < 0x48) return st::BUFFER_TOO_SMALL;
         u32 idx = *gp<u32>(data);
         if ((idx & 0xFFFF) != 0 || (idx >> 16) != 0) return st::INVALID_PARAMETER;
         std::memset(gp<void>(data + 4), 0, size - 4);
@@ -299,7 +299,7 @@ NTSYS(NtGdiDdDDIQueryAdapterInfo) {
         put(data, adapter_name(gpu), 259);
         return st::SUCCESS;
     // What later driver models can do besides, overlays and flips: none of it.
-    case 19: case 20: case 22: case 23: case 25: case 27: case 28: case 38: case 39: case 40: case 43: case 44: case 45: case 46:
+    case 19: case 20: case 22: case 23: case 27: case 28: case 38: case 39: case 40: case 43: case 44: case 45: case 46:
     case 58: case 59: case 68: case 70: case 71: case 72: case 73: case 74: case 75: case 76: case 77: case 80: case 81:
         std::memset(gp<void>(data), 0, size);
         return st::SUCCESS;
@@ -519,23 +519,23 @@ NTSYS(NtGdiDdDDIQueryStatistics) {
     };
     switch (type) {
     case 0:  // ADAPTER
-        std::memset(gp<void>(out), 0, 0x108);
+        std::memset(gp<void>(out), 0, 0x308);
         gp<u32>(out)[0] = 1;            // NbSegments (1 shared aperture segment)
         gp<u32>(out)[1] = 1;            // NodeCount (1 3D engine node)
         gp<u32>(out)[2] = gpu ? 1 : 0;  // VidPnSourceCount
         gp<u32>(out)[3] = 1;            // VSyncEnabled
         return st::SUCCESS;
     case 1:  // PROCESS
-        std::memset(gp<void>(out), 0, 0x40);
+        std::memset(gp<void>(out), 0, 0x90);
         return st::SUCCESS;
     case 2:  // PROCESS_ADAPTER
-        std::memset(gp<void>(out), 0, 0x40);
+        std::memset(gp<void>(out), 0, 0x100);
         gp<u32>(out)[0] = 1;
         gp<u32>(out)[1] = 1;
         gp<u32>(out)[2] = gpu ? 1 : 0;
         return st::SUCCESS;
     case 3: {  // SEGMENT
-        std::memset(gp<void>(out), 0, 0x80);
+        std::memset(gp<void>(out), 0, 0x98);
         u64 used = used_bytes();
         gp<u64>(out)[0] = shared_memory_budget();  // CommitLimit
         gp<u64>(out)[1] = used;                    // BytesCommitted
@@ -544,15 +544,21 @@ NTSYS(NtGdiDdDDIQueryStatistics) {
         return st::SUCCESS;
     }
     case 4:  // PROCESS_SEGMENT
-        std::memset(gp<void>(out), 0, 0x40);
+        std::memset(gp<void>(out), 0, 0xD8);
         *gp<u64>(out) = used_bytes();
         return st::SUCCESS;
     case 5:  // NODE
-    case 6:  // PROCESS_NODE
-        std::memset(gp<void>(out), 0, 0x60);
+        std::memset(gp<void>(out), 0, 0x260);
         return st::SUCCESS;
-    case 7:   // VIDPNSOURCE
-    case 8:   // PROCESS_VIDPNSOURCE
+    case 6:  // PROCESS_NODE
+        std::memset(gp<void>(out), 0, 0x110);
+        return st::SUCCESS;
+    case 7:  // VIDPNSOURCE
+        std::memset(gp<void>(out), 0, 0xE0);
+        return st::SUCCESS;
+    case 8:  // PROCESS_VIDPNSOURCE
+        std::memset(gp<void>(out), 0, 0x50);
+        return st::SUCCESS;
     case 9:   // PROCESS_SEGMENT_GROUP
     case 10:  // PHYSICAL_ADAPTER
         std::memset(gp<void>(out), 0, 0x40);

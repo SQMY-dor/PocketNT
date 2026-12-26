@@ -170,6 +170,8 @@ final class Gpu {
             errReader.join(1000);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            end = "no interrupted";
+            p.destroyForcibly();
         }
         String stdout, stderr;
         synchronized (out) { stdout = out.toString().trim(); }

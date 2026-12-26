@@ -53,7 +53,10 @@ for f in pntshell.exe pntd3d.dll pntaudio.dll; do
   [[ -f "$ROOT/build/guest/$f" ]] && cp "$ROOT/build/guest/$f" "$OUT/apk/assets/"
 done
 # Without what only a debugger needs; the files in build/android keep it.
-NDK="${ANDROID_NDK_HOME:-$(ls -d "$SDK"/ndk/* 2>/dev/null | sort -V | tail -1)}"
+NDK="${ANDROID_NDK_HOME:-}"
+if [[ -z "$NDK" ]]; then
+  NDK="$(ls -d "$SDK"/ndk/* "$HOME"/Library/Android/sdk/ndk/* "$HOME"/Android/Sdk/ndk/* /opt/android-ndk* 2>/dev/null | sort -V | tail -1 || true)"
+fi
 STRIP="$(ls "$NDK"/toolchains/llvm/prebuilt/*/bin/llvm-strip 2>/dev/null | head -1 || true)"
 [[ -n "$STRIP" ]] && "$STRIP" --strip-debug "$OUT"/apk/lib/arm64-v8a/*.so
 # Verify 16 KB ELF LOAD segment (and RELRO) alignment required by Android 15/16.
